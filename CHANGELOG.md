@@ -4,6 +4,38 @@ Alle bemerkenswerten Änderungen am Service. Format lose an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt;
 SemVer in `pyproject.toml`.
 
+## [2.24.0] - 2026-12-19 (Karte BRO-0166: tws-Watchdog nennt den Grund, wenn das IB Gateway an einem Dialog hängt)
+
+Beim Ausfall vom 17. bis 19.12.2026 meldete der Watchdog nur „tws
+unhealthy“. Der Grund stand in einem Fenster des IB Gateway, das niemand
+sah, und die Paper-Auto-Recovery lief nach dem Recreate in denselben
+Dialog.
+
+- **Befund im Alarm.** Ist ein Stack down, liest `scripts/tws_watchdog.py`
+  die letzten Zeilen von `docker logs` des tws-Containers und ordnet den
+  Abschnitt nach dem letzten Login-Klick ein: „wartet auf 2FA“ (Dialog
+  `Second Factor Authentication` offen) oder „hängt an Dialog nach Login“
+  (titelloser Dialog offen, kein `Configuration tasks completed`), mit dem
+  Dialogtext, soweit IBC ihn geloggt hat. Ohne Auffälligkeit bleibt der
+  Alarmtext wie bisher. Kontonummern werden geschwärzt, Eingabefelder nie
+  gelesen.
+- **Recreate hilft nicht.** Hängt der Paper-Container nach dem
+  Auto-Recreate am selben Befund, sagt ein einmaliger Alarm pro
+  Down-Episode ausdrücklich, dass ein Recreate nicht hilft. Kein
+  zusätzlicher Recreate, kein Klick auf Dialoge; Live bleibt beim Alarm.
+- **IBC-Strukturlogging.** `compose.yaml` setzt im tws-Service
+  `LogStructureScope=untitled` und `LogStructureWhen=open` über einen
+  `command`-Vorlauf, der eine Kopie des gnzsnz-Templates anpasst und dann
+  `run.sh` startet. Override per `BG_TWS_LOG_STRUCTURE_SCOPE` /
+  `BG_TWS_LOG_STRUCTURE_WHEN`.
+- **Runbook.** `docs/runbooks/tws-recovery.md` Abschnitt 8 „Gateway hängt
+  an einem Dialog“ mit dem Vorgehen vom 19.12.2026 (Log, Xvfb-Bildschirmfoto,
+  Ursache nach Dialogtext).
+- **Ausrollen.** Kein neues gateway-Image. Auf cma-pi-1 in beiden Clones
+  `git pull`. Der Watchdog wirkt mit dem nächsten Timer-Lauf, das
+  Strukturlogging erst nach einem Recreate des tws-Containers (Live mit
+  2FA, sinnvoll zusammen mit dem nächsten ohnehin fälligen Recreate).
+
 ## [2.23.0] - 2026-12-19 (Karte BRO-0165: tws-Image auf fester IB-Gateway-Version, veralteter Stand per ntfy)
 
 Am 17.12.2026 kündigte IBKR IB Gateway 10.45.1f ab. Beide tws-Container

@@ -840,3 +840,515 @@ class TestComposeImagePin:
         assert images == ["ghcr.io/gnzsnz/ib-gateway:${BG_TWS_IMAGE_TAG:-10.50.1l}"]
         default = images[0].split(":-", 1)[1].rstrip("}")
         assert wd.parse_version(default) is not None
+
+
+# ---- Log-Auswertung bei down (Karte BRO-0166) ----------------------------
+
+
+def _ibc(text: str) -> str:
+    return f"2026-12-17 23:16:05:123 IBC: {text}"
+
+
+_SOCAT_REFUSED = [
+    "2026/12/17 23:17:0%d socat[4711] E connect(5, AF=2 127.0.0.1:4002, 16): "
+    "Connection refused" % i
+    for i in range(5)
+]
+
+# Ausschnitt vom 19.12.2026: Login geklickt, danach nur ein titelloser
+# Dialog, kein "Configuration tasks completed", danach endlos socat.
+_LOG_STUCK_DIALOG = "\n".join(
+    [
+        ".> Starting IBC in paper mode, with params:",
+        _ibc("detected frame entitled: IBKR Gateway; event=Opened"),
+        _ibc("Login dialog WINDOW_OPENED: LoginState is LOGGED_OUT"),
+        _ibc("Click button: Paper Log In"),
+        _ibc("detected dialog entitled: ** no title **; event=Opened"),
+        _ibc("detected dialog entitled: ** no title **; event=Activated"),
+        *_SOCAT_REFUSED,
+    ]
+)
+
+# Derselbe Haenger mit LogStructureScope=untitled/LogStructureWhen=open:
+# IBC loggt die Struktur des titellosen Dialogs samt Text.
+_LOG_STUCK_DIALOG_WITH_TEXT = "\n".join(
+    [
+        _ibc("Click button: Log In"),
+        _ibc("detected dialog entitled: ** no title **; event=Opened"),
+        _ibc("Window structure for dialog entitled: ** no title **; event=Opened"),
+        "",
+        "null(javax.swing.JRootPane){javax.swing.JRootPane}",
+        "|   null(javax.swing.JOptionPane){JOptionPane: javax.swing.JPanel[,0,0,0x0]}",
+        "|   |   null(javax.swing.JLabel){JLabel: <html>The version of the application "
+        "you are running, 1045.1f, is no longer supported.<br>Please download "
+        "the latest version (account DU1234567).</html>}",
+        "|   |   null(javax.swing.JTextField){JTextField: cborlm399}",
+        "|   |   null(javax.swing.JTextPane){JTextPane: <html>",
+        "  <head>",
+        "",
+        "  </head>",
+        "  <body>Visit our website.</body>",
+        "</html>",
+        "}",
+        "|   |   null(javax.swing.JButton){JButton: OK}",
+        "",
+        "",
+        *_SOCAT_REFUSED,
+    ]
+)
+
+_LOG_WAITING_2FA = "\n".join(
+    [
+        _ibc("Click button: Log In"),
+        _ibc("detected dialog entitled: Second Factor Authentication; event=Opened"),
+        _ibc("Second Factor Authentication dialog: selecting IB Key"),
+        _ibc("Click button: OK"),
+        _ibc("detected dialog entitled: Second Factor Authentication; event=Activated"),
+        *_SOCAT_REFUSED,
+    ]
+)
+
+# Login sauber durch, Dialoge geschlossen, Listener spaeter tot.
+_LOG_INCONSPICUOUS = "\n".join(
+    [
+        _ibc("Click button: Log In"),
+        _ibc("detected dialog entitled: Second Factor Authentication; event=Opened"),
+        _ibc("detected dialog entitled: Second Factor Authentication; event=Closed"),
+        _ibc("detected dialog entitled: ** no title **; event=Opened"),
+        _ibc("Configuration tasks completed"),
+        *_SOCAT_REFUSED,
+    ]
+)
+
+
+def _logs(mapping: dict[str, str]):
+    return lambda container: mapping.get(container, "")
+
+
+def _run_with_logs(stacks, *, logs_map: dict[str, str], **kw):
+    """_run mit Log-Quelle; wd.run direkt, damit docker_logs reinkommt."""
+    return wd.run(
+        stacks=stacks,
+        state_file=kw["state_file"],
+        now=kw.get("now", _NOW),
+        down_threshold=kw.get("down_threshold", 2),
+        realert_hours=kw.get("realert_hours", 6.0),
+        auto_recreate_paper=kw.get("auto_recreate_paper", True),
+        docker_inspect=_inspect(kw["inspect_map"]),
+        http_get=_http(kw["http_map"]),
+        ntfy_send=kw["ntfy"],
+        recreate=kw["recreate"],
+        docker_logs=_logs(logs_map),
+    )
+
+
+class TestDiagnoseLog:
+    def test_stuck_dialog_without_structure(self) -> None:
+        d = wd.diagnose_log(_LOG_STUCK_DIALOG)
+        assert d.kind == wd.DIAG_STUCK_DIALOG
+        assert d.dialog_text is None
+        assert "hängt an Dialog nach Login" in d.label()
+
+    def test_stuck_dialog_text_from_structure(self) -> None:
+        d = wd.diagnose_log(_LOG_STUCK_DIALOG_WITH_TEXT)
+        assert d.kind == wd.DIAG_STUCK_DIALOG
+        assert d.dialog_text is not None
+        assert "1045.1f, is no longer supported" in d.dialog_text
+        assert "Visit our website." in d.dialog_text
+        # Keine Kontonummer, kein Benutzername aus Eingabefeldern, kein HTML,
+        # kein toString der JOptionPane, kein Button-Text, keine socat-Zeile.
+        assert "DU1234567" not in d.dialog_text and "[Konto]" in d.dialog_text
+        assert "cborlm399" not in d.dialog_text
+        assert "<html>" not in d.dialog_text and "<br>" not in d.dialog_text
+        assert "javax" not in d.dialog_text
+        assert "OK" not in d.dialog_text.split()
+        assert "socat" not in d.dialog_text
+
+    def test_dialog_text_is_capped(self) -> None:
+        long = _LOG_STUCK_DIALOG_WITH_TEXT.replace(
+            "Please download", "Please download " + "x" * 600
+        )
+        d = wd.diagnose_log(long)
+        assert len(d.dialog_text) <= wd._DIALOG_TEXT_MAX
+
+    def test_waiting_for_2fa(self) -> None:
+        d = wd.diagnose_log(_LOG_WAITING_2FA)
+        assert d.kind == wd.DIAG_WAITING_2FA
+        assert "wartet auf 2FA" in d.label()
+
+    def test_2fa_closed_then_untitled_open_is_stuck(self) -> None:
+        log = "\n".join(
+            [
+                _ibc("Click button: Log In"),
+                _ibc("detected dialog entitled: Second Factor Authentication; event=Opened"),
+                _ibc("detected dialog entitled: Second Factor Authentication; event=Closed"),
+                _ibc("detected dialog entitled: ** no title **; event=Opened"),
+            ]
+        )
+        assert wd.diagnose_log(log).kind == wd.DIAG_STUCK_DIALOG
+
+    def test_untitled_closed_is_unknown(self) -> None:
+        log = "\n".join(
+            [
+                _ibc("Click button: Log In"),
+                _ibc("detected dialog entitled: ** no title **; event=Opened"),
+                _ibc("detected dialog entitled: ** no title **; event=Closed"),
+            ]
+        )
+        assert wd.diagnose_log(log).kind == wd.DIAG_UNKNOWN
+
+    def test_inconspicuous_log_is_unknown(self) -> None:
+        d = wd.diagnose_log(_LOG_INCONSPICUOUS)
+        assert d.kind == wd.DIAG_UNKNOWN
+        assert d.label() is None
+
+    def test_no_login_click_is_unknown(self) -> None:
+        log = _ibc("detected dialog entitled: ** no title **; event=Opened")
+        assert wd.diagnose_log(log).kind == wd.DIAG_UNKNOWN
+        assert wd.diagnose_log("").kind == wd.DIAG_UNKNOWN
+
+    def test_only_segment_after_last_login_counts(self) -> None:
+        # Alter Container-Lauf hing am 2FA, der juengste Login am Dialog.
+        log = _LOG_WAITING_2FA + "\n" + _LOG_STUCK_DIALOG
+        assert wd.diagnose_log(log).kind == wd.DIAG_STUCK_DIALOG
+
+
+class TestCheckStackLogs:
+    _CFG = wd.StackConfig("paper", "paper-tws", "http://paper/v1/health", is_paper=True)
+
+    def _check(self, health: str, gateway_ok: bool, logs):
+        return wd.check_stack(
+            self._CFG,
+            docker_inspect=_inspect({"paper-tws": health}),
+            http_get=_http({"http://paper/v1/health": gateway_ok}),
+            docker_logs=logs,
+        )
+
+    def test_down_reads_logs_of_tws_container(self) -> None:
+        seen: list[str] = []
+
+        def logs(container: str) -> str:
+            seen.append(container)
+            return _LOG_STUCK_DIALOG
+
+        check = self._check("unhealthy", False, logs)
+        assert seen == ["paper-tws"]
+        assert check.diagnosis.kind == wd.DIAG_STUCK_DIALOG
+        assert check.reason == "tws-Container=unhealthy; gateway /v1/health nicht erreichbar"
+
+    @pytest.mark.parametrize(("health", "gateway_ok"), [("healthy", True), ("starting", False)])
+    def test_up_or_starting_does_not_read_logs(self, health: str, gateway_ok: bool) -> None:
+        seen: list[str] = []
+        check = self._check(health, gateway_ok, lambda c: seen.append(c) or "")
+        assert check.up is True
+        assert seen == []
+        assert check.diagnosis is None
+
+    def test_log_source_raising_is_no_diagnosis(self) -> None:
+        def boom(container: str) -> str:
+            raise RuntimeError("docker kaputt")
+
+        check = self._check("unhealthy", False, boom)
+        assert check.up is False
+        assert check.diagnosis is None
+
+    def test_without_log_source_no_diagnosis(self) -> None:
+        assert self._check("unhealthy", False, None).diagnosis is None
+
+
+class TestProcessStackDiagnosis:
+    """Alarmtext mit Befund, Vorbild test_live_down_reaches_threshold_alerts_no_recreate."""
+
+    def _drive(self, tmp_path: Path, stacks, logs_map, *, runs: int = 2, ntfy=None,
+               recreate=None, now: datetime = _NOW):
+        ntfy = ntfy or _Ntfy()
+        recreate = recreate or _Recreate()
+        name = stacks[0].name
+        out = None
+        for i in range(runs):
+            out = _run_with_logs(
+                stacks, logs_map=logs_map, state_file=tmp_path / "s.json",
+                now=now + timedelta(minutes=15 * i),
+                inspect_map={f"{name}-tws": "unhealthy"},
+                http_map={f"http://{name}/v1/health": False},
+                ntfy=ntfy, recreate=recreate,
+            )
+        return out, ntfy, recreate
+
+    def test_live_stuck_dialog_names_finding(self, tmp_path: Path) -> None:
+        out, ntfy, recreate = self._drive(
+            tmp_path, _stacks(paper=False), {"live-tws": _LOG_STUCK_DIALOG}
+        )
+        assert out[0].alerted is True
+        assert recreate.calls == []
+        _t, message, prio, _a = ntfy.calls[-1]
+        assert prio == "urgent"
+        assert "Befund: hängt an Dialog nach Login" in message
+        assert "Manueller Recovery" in message
+
+    def test_live_waiting_2fa_names_finding(self, tmp_path: Path) -> None:
+        _out, ntfy, recreate = self._drive(
+            tmp_path, _stacks(paper=False), {"live-tws": _LOG_WAITING_2FA}
+        )
+        assert recreate.calls == []
+        assert "Befund: wartet auf 2FA" in ntfy.calls[-1][1]
+
+    def test_dialog_text_in_alert(self, tmp_path: Path) -> None:
+        _out, ntfy, _r = self._drive(
+            tmp_path, _stacks(paper=False), {"live-tws": _LOG_STUCK_DIALOG_WITH_TEXT}
+        )
+        message = ntfy.calls[-1][1]
+        assert "is no longer supported" in message
+        assert "DU1234567" not in message and "cborlm399" not in message
+
+    def test_inconspicuous_log_alert_as_before(self, tmp_path: Path) -> None:
+        _out, with_logs, _r = self._drive(
+            tmp_path / "a", _stacks(paper=False), {"live-tws": _LOG_INCONSPICUOUS}
+        )
+        before = _Ntfy()
+        for _ in range(2):
+            _run(_stacks(paper=False), state_file=tmp_path / "b.json",
+                 inspect_map={"live-tws": "unhealthy"},
+                 http_map={"http://live/v1/health": False},
+                 ntfy=before, recreate=_Recreate())
+        assert with_logs.calls == before.calls
+        assert "Befund" not in with_logs.calls[-1][1]
+
+    def test_paper_same_finding_after_recreate_says_recreate_futile(
+        self, tmp_path: Path
+    ) -> None:
+        # Lauf 2: Schwelle, Recreate, Alarm. Lauf 3: neuer Container haengt am
+        # selben Dialog -> sofort (innerhalb des Re-Alert-Fensters) ein Alarm,
+        # dass ein Recreate nicht hilft; kein zweiter Recreate.
+        out, ntfy, recreate = self._drive(
+            tmp_path, _stacks(live=False), {"paper-tws": _LOG_STUCK_DIALOG}, runs=3
+        )
+        assert recreate.calls == ["paper"]
+        assert len(ntfy.calls) == 2
+        assert "force-recreatet" in ntfy.calls[0][1]
+        assert "hilft nicht" not in ntfy.calls[0][1]
+        message = ntfy.calls[1][1]
+        assert "Befund: hängt an Dialog nach Login" in message
+        assert "ein Recreate hilft nicht" in message
+        assert out[0].alerted is True
+        assert ntfy.calls[1][2] == "high"
+
+    def test_recreate_futile_alert_only_once(self, tmp_path: Path) -> None:
+        _out, ntfy, recreate = self._drive(
+            tmp_path, _stacks(live=False), {"paper-tws": _LOG_STUCK_DIALOG}, runs=6
+        )
+        assert recreate.calls == ["paper"]
+        assert len(ntfy.calls) == 2  # Recreate-Alarm + einmal "hilft nicht"
+
+    def test_recreate_futile_hint_kept_on_realert(self, tmp_path: Path) -> None:
+        ntfy, recreate = _Ntfy(), _Recreate()
+        self._drive(tmp_path, _stacks(live=False), {"paper-tws": _LOG_STUCK_DIALOG},
+                    runs=3, ntfy=ntfy, recreate=recreate)
+        self._drive(tmp_path, _stacks(live=False), {"paper-tws": _LOG_STUCK_DIALOG},
+                    runs=1, ntfy=ntfy, recreate=recreate, now=_NOW + timedelta(hours=7))
+        assert len(ntfy.calls) == 3
+        assert "ein Recreate hilft nicht" in ntfy.calls[-1][1]
+        assert recreate.calls == ["paper"]
+
+    def test_paper_different_finding_after_recreate_no_futile_hint(
+        self, tmp_path: Path
+    ) -> None:
+        ntfy, recreate = _Ntfy(), _Recreate()
+        self._drive(tmp_path, _stacks(live=False), {"paper-tws": _LOG_STUCK_DIALOG},
+                    ntfy=ntfy, recreate=recreate)
+        self._drive(tmp_path, _stacks(live=False), {"paper-tws": _LOG_WAITING_2FA},
+                    runs=1, ntfy=ntfy, recreate=recreate, now=_NOW + timedelta(hours=1))
+        assert len(ntfy.calls) == 1  # Re-Alert-Fenster gilt wie bisher
+
+    def test_paper_unknown_finding_after_recreate_no_futile_alert(
+        self, tmp_path: Path
+    ) -> None:
+        _out, ntfy, _r = self._drive(
+            tmp_path, _stacks(live=False), {"paper-tws": _LOG_INCONSPICUOUS}, runs=3
+        )
+        assert len(ntfy.calls) == 1
+        assert "hilft nicht" not in ntfy.calls[0][1]
+
+    def test_futile_push_failure_retries(self, tmp_path: Path) -> None:
+        recreate = _Recreate()
+        stacks, logs = _stacks(live=False), {"paper-tws": _LOG_STUCK_DIALOG}
+        self._drive(tmp_path, stacks, logs, recreate=recreate)
+        failing = _Ntfy(ok=False)
+        self._drive(tmp_path, stacks, logs, runs=1, ntfy=failing, recreate=recreate,
+                    now=_NOW + timedelta(minutes=30))
+        assert len(failing.calls) == 1
+        ntfy = _Ntfy()
+        self._drive(tmp_path, stacks, logs, runs=1, ntfy=ntfy, recreate=recreate,
+                    now=_NOW + timedelta(minutes=45))
+        assert len(ntfy.calls) == 1 and "hilft nicht" in ntfy.calls[0][1]
+
+    def test_recovery_resets_futile_state(self, tmp_path: Path) -> None:
+        ntfy, recreate = _Ntfy(), _Recreate()
+        stacks, logs = _stacks(live=False), {"paper-tws": _LOG_STUCK_DIALOG}
+        self._drive(tmp_path, stacks, logs, runs=3, ntfy=ntfy, recreate=recreate)
+        _run_with_logs(stacks, logs_map=logs, state_file=tmp_path / "s.json",
+                       now=_NOW + timedelta(hours=1),
+                       inspect_map={"paper-tws": "healthy"},
+                       http_map={"http://paper/v1/health": True},
+                       ntfy=ntfy, recreate=recreate)
+        st = wd.WatchdogState.load(tmp_path / "s.json").for_stack("paper")
+        assert "pre_recreate_finding" not in st
+        assert "futile_recreate_alerted" not in st
+        # Neue Episode: wieder Recreate und wieder einmal "hilft nicht".
+        self._drive(tmp_path, stacks, logs, runs=3, ntfy=ntfy, recreate=recreate,
+                    now=_NOW + timedelta(hours=2))
+        assert recreate.calls == ["paper", "paper"]
+        assert sum("hilft nicht" in c[1] for c in ntfy.calls) == 2
+
+
+class TestDefaultDockerLogs:
+    def test_calls_docker_logs_tail_with_stderr_merged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import subprocess
+
+        seen: list = []
+
+        def _fake(cmd, **kw):
+            seen.append((cmd, kw))
+            return subprocess.CompletedProcess(cmd, 0, stdout="line\n", stderr=None)
+
+        monkeypatch.setattr(wd.subprocess, "run", _fake)
+        assert wd._default_docker_logs("paper-tws") == "line\n"
+        cmd, kw = seen[0]
+        assert cmd == ["docker", "logs", "--tail", str(wd._DOCKER_LOG_TAIL), "paper-tws"]
+        assert kw["stderr"] is subprocess.STDOUT
+
+    @pytest.mark.parametrize("fail", ["rc", "oserror"])
+    def test_failure_returns_empty(self, monkeypatch: pytest.MonkeyPatch, fail: str) -> None:
+        import subprocess
+
+        def _fake(cmd, **kw):
+            if fail == "oserror":
+                raise OSError("no docker")
+            return subprocess.CompletedProcess(cmd, 1, stdout="Error: No such container")
+
+        monkeypatch.setattr(wd.subprocess, "run", _fake)
+        assert wd._default_docker_logs("x") == ""
+
+
+class TestComposeLogStructure:
+    """Der command-Vorlauf in compose.yaml setzt LogStructure im Template
+    (BRO-0166). Gefahren gegen ein Ersatz-Template und ein Ersatz-run.sh."""
+
+    def _command(self) -> list[str]:
+        yaml = pytest.importorskip("yaml")
+        text = (_REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+        tws = yaml.safe_load(text)["services"]["tws"]
+        env = dict(e.split("=", 1) for e in tws["environment"])
+        assert env["LOG_STRUCTURE_SCOPE"] == "${BG_TWS_LOG_STRUCTURE_SCOPE:-untitled}"
+        assert env["LOG_STRUCTURE_WHEN"] == "${BG_TWS_LOG_STRUCTURE_WHEN:-open}"
+        # docker compose macht aus $$ ein $.
+        return [part.replace("$$", "$") for part in tws["command"]]
+
+    def _run(self, tmp_path: Path, *, template_exists: bool = True):
+        import os
+        import shutil
+        import subprocess
+
+        if not shutil.which("bash"):
+            pytest.skip("bash nicht verfuegbar")
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        run_sh = scripts / "run.sh"
+        run_sh.write_text('#!/bin/bash\necho "TMPL=$IBC_INI_TMPL"\ncat "$IBC_INI_TMPL"\n')
+        run_sh.chmod(0o755)
+        tmpl = tmp_path / "config.ini.tmpl"
+        if template_exists:
+            tmpl.write_text(
+                "# LogStructureScope=known im Kommentar bleibt\n"
+                "IbLoginId=${TWS_USERID}\n"
+                "LogStructureScope=known\n"
+                "LogStructureWhen=never\n"
+            )
+        env = {
+            **os.environ,
+            "IBC_INI_TMPL": str(tmpl),
+            "SCRIPT_PATH": str(scripts),
+            "LOG_STRUCTURE_SCOPE": "untitled",
+            "LOG_STRUCTURE_WHEN": "open",
+        }
+        return subprocess.run(
+            self._command(), capture_output=True, text=True, env=env, timeout=30
+        )
+
+    def test_sets_log_structure_in_template_copy(self, tmp_path: Path) -> None:
+        r = self._run(tmp_path)
+        assert r.returncode == 0, r.stderr
+        assert "TMPL=/tmp/ibc-config.ini.tmpl" in r.stdout
+        assert "\nLogStructureScope=untitled\n" in r.stdout
+        assert "\nLogStructureWhen=open\n" in r.stdout
+        assert "# LogStructureScope=known im Kommentar bleibt" in r.stdout
+        assert "IbLoginId=${TWS_USERID}" in r.stdout  # envsubst macht run.sh
+        # Original-Template unveraendert.
+        assert "LogStructureWhen=never" in (tmp_path / "config.ini.tmpl").read_text()
+
+    def test_missing_template_still_starts_run_sh(self, tmp_path: Path) -> None:
+        r = self._run(tmp_path, template_exists=False)
+        assert f"TMPL={tmp_path / 'config.ini.tmpl'}" in r.stdout
+        assert "Original-Template" in r.stdout
+
+
+class TestDialogTextEdges:
+    """Grenzen des Strukturblocks (Mutationsproben BRO-0166)."""
+
+    def _stuck(self, *structure: str) -> wd.LogDiagnosis:
+        return wd.diagnose_log(
+            "\n".join(
+                [
+                    _ibc("Click button: Log In"),
+                    _ibc("detected dialog entitled: ** no title **; event=Opened"),
+                    _ibc("Window structure for dialog entitled: ** no title **; event=Opened"),
+                    "",
+                    *structure,
+                ]
+            )
+        )
+
+    def test_last_text_component_before_socat_lines(self) -> None:
+        d = self._stuck(
+            "null(javax.swing.JRootPane){javax.swing.JRootPane}",
+            "|   null(javax.swing.JLabel){JLabel: Version no longer supported}",
+            "",
+            "",
+            *_SOCAT_REFUSED,
+        )
+        assert d.dialog_text == "Version no longer supported"
+
+    def test_duplicate_texts_once(self) -> None:
+        # JOptionPane mit String-Message und das Label, das sie darstellt.
+        d = self._stuck(
+            "null(javax.swing.JOptionPane){JOptionPane: Version no longer supported}",
+            "|   null(javax.swing.JLabel){JLabel: Version no longer supported}",
+        )
+        assert d.dialog_text == "Version no longer supported"
+
+    def test_titled_structure_block_after_untitled_is_ignored(self) -> None:
+        d = self._stuck(
+            "|   null(javax.swing.JLabel){JLabel: Version no longer supported}",
+            _ibc("Window structure for dialog entitled: Other; event=Opened"),
+            "|   null(javax.swing.JLabel){JLabel: Fremdtext}",
+        )
+        assert d.dialog_text == "Version no longer supported"
+
+
+class TestMainDiagnosis:
+    def test_main_uses_docker_logs(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(wd, "_DEFAULT_STACKS", _stacks(paper=False))
+        monkeypatch.setattr(wd, "_default_docker_inspect", _inspect({"live-tws": "unhealthy"}))
+        monkeypatch.setattr(wd, "_default_http_get", _http({}))
+        monkeypatch.setattr(wd, "_default_docker_logs", _logs({"live-tws": _LOG_WAITING_2FA}))
+        ntfy = _Ntfy()
+        monkeypatch.setattr(wd, "_default_ntfy_send", lambda url: ntfy)
+        argv = ["--ntfy-url", "http://ntfy/x", "--state-file", str(tmp_path / "s.json"),
+                "--no-version-check"]
+        assert wd.main(argv) == wd.EXIT_OK
+        assert wd.main(argv) == wd.EXIT_DOWN
+        assert "Befund: wartet auf 2FA" in ntfy.calls[-1][1]

@@ -41,6 +41,15 @@ Check pullt und recreatet NIE (Live kostet 2FA, Versionswechsel ist
 Operator-Entscheidung) und beeinflusst den Exit-Code nicht; schlaegt die
 Upstream-Abfrage fehl, gibt es keinen Alarm.
 
+Ist ein Stack down, liest der Watchdog ausserdem die letzten Zeilen von
+``docker logs`` des tws-Containers und ordnet den Zustand ein (Karte
+BRO-0166): wartet auf 2FA, haengt an einem Dialog nach dem Login (mit dem
+Dialogtext, sofern IBC die Fensterstruktur loggt, siehe compose.yaml
+``LOG_STRUCTURE_*``) oder unbekannt. Der ntfy-Text nennt den Befund. Haengt
+der Paper-Container nach dem Auto-Recreate wieder am selben Befund, sagt
+ein einmaliger Alarm, dass ein Recreate nicht hilft. Der Watchdog klickt
+nie auf Dialoge und recreatet deswegen nicht zusaetzlich.
+
 Exit-Codes (fuer systemd-Sichtbarkeit, analog doc-drift):
 - ``0`` - alle ueberwachten Stacks up (oder Down noch unter Schwelle).
 - ``1`` - mindestens ein Stack dauerhaft down (Alarm ausgeloest).
@@ -77,6 +86,11 @@ _DEFAULT_RECREATE_SCRIPT = _REPO_ROOT / "ops" / "recreate-tws.sh"
 _HTTP_TIMEOUT_S = 8.0
 _DOCKER_TIMEOUT_S = 15.0
 _RECREATE_TIMEOUT_S = 180.0
+# Zeilen aus ``docker logs --tail``. Grosszuegig, weil nach einem Haenger
+# socat-Fehlerzeilen den Login-Abschnitt nach oben schieben (BRO-0166).
+_DOCKER_LOG_TAIL = 20000
+_DIALOG_TEXT_MAX = 300
+_STRUCTURE_MAX_LINES = 400  # Obergrenze fuer einen IBC-Strukturblock
 
 # Upstream-Referenz fuer die Versionspruefung (BRO-0165). Anonymer Pull-
 # Token von ghcr.io, kein Zugangsdatum von uns.
@@ -134,6 +148,7 @@ class StackCheck:
     tws_health: str  # "healthy" | "unhealthy" | "starting" | "missing" | "error"
     gateway_ok: bool
     reason: str
+    diagnosis: "LogDiagnosis | None" = None  # nur bei down und mit Log-Quelle
 
 
 @dataclass
@@ -198,6 +213,7 @@ DockerInspectFn = Callable[[str], str]
 HttpGetFn = Callable[[str], bool]
 NtfySendFn = Callable[..., bool]  # (title, message, priority, actions=None) -> ok
 RecreateFn = Callable[[str], bool]  # (stack_name) -> ok
+DockerLogsFn = Callable[[str], str]  # (container) -> letzte Log-Zeilen
 LocalVersionFn = Callable[[str], "str | None"]  # (container) -> Label oder None
 UpstreamVersionFn = Callable[[], "str | None"]  # () -> Label von stable oder None
 
@@ -244,17 +260,168 @@ def _default_http_get(url: str) -> bool:
     return resp.status_code == 200
 
 
+def _default_docker_logs(container: str) -> str:
+    """Letzte Zeilen von ``docker logs`` (stdout und stderr zusammen).
+
+    Leerer Text, wenn der Container fehlt oder Docker nicht antwortet.
+    """
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["docker", "logs", "--tail", str(_DOCKER_LOG_TAIL), container],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=_DOCKER_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout
+
+
+# ---- Log-Auswertung (BRO-0166) ------------------------------------------
+
+DIAG_WAITING_2FA = "waiting_2fa"
+DIAG_STUCK_DIALOG = "stuck_dialog"
+DIAG_UNKNOWN = "unknown"
+
+_NO_TITLE = "** no title **"  # IBC SwingUtils.NO_TITLE
+_2FA_TITLE = "Second Factor Authentication"
+_LOGIN_CLICK_RE = re.compile(r"Click button: (?:Paper )?Log In\b")
+_CONFIG_DONE = "Configuration tasks completed"
+_DIALOG_EVENT_RE = re.compile(r"IBC: detected dialog entitled: (.*?); event=(\w[\w ]*)")
+_STRUCTURE_START_RE = re.compile(
+    r"IBC: Window structure for dialog entitled: (.*?); event="
+)
+# Komponente der IBC-Strukturausgabe, z.B.
+# "|   null(javax.swing.JLabel){JLabel: <html>The version ...</html>}".
+# Der Text kann ueber mehrere Zeilen laufen (JTextPane liefert HTML), daher
+# endet er erst vor der naechsten Komponente oder am Blockende. Nur Text-
+# Komponenten; JTextField/JPasswordField bewusst nicht (Eingaben).
+_COMPONENT_START = r"^[|\s]*\S*\([\w.$]+\)\{"
+_STRUCTURE_TEXT_RE = re.compile(
+    _COMPONENT_START
+    + r"(?:\[Disabled\])?(?:JLabel|JTextPane|JTextArea|JOptionPane): (.*?)\}[ \t]*"
+    + r"(?=\n" + _COMPONENT_START[1:] + r"|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+# Kontonummern (U1234567, DU1234567, F.../DF...) nie in den ntfy-Text.
+_ACCOUNT_RE = re.compile(r"\b(?:DU|DF|U|F)\d{5,}\b")
+
+
+@dataclass(frozen=True)
+class LogDiagnosis:
+    """Einordnung des tws-Zustands aus dem IBC-Log."""
+
+    kind: str  # DIAG_WAITING_2FA | DIAG_STUCK_DIALOG | DIAG_UNKNOWN
+    dialog_text: str | None = None
+
+    def label(self) -> str | None:
+        """Text fuer den ntfy-Alarm; None bei unbekannt (Alarm wie bisher)."""
+        if self.kind == DIAG_WAITING_2FA:
+            return "wartet auf 2FA (Dialog Second Factor Authentication offen)"
+        if self.kind == DIAG_STUCK_DIALOG:
+            if self.dialog_text:
+                return f'hängt an Dialog nach Login: "{self.dialog_text}"'
+            return "hängt an Dialog nach Login (Dialogtext nicht im Log)"
+        return None
+
+
+def _clean_dialog_text(raw: str) -> str:
+    text = _HTML_TAG_RE.sub(" ", raw.replace("<br>", " "))
+    text = text.replace("&nbsp;", " ").replace("&amp;", "&")
+    text = _ACCOUNT_RE.sub("[Konto]", " ".join(text.split()))
+    if len(text) > _DIALOG_TEXT_MAX:
+        text = text[: _DIALOG_TEXT_MAX - 1].rstrip() + "…"
+    return text
+
+
+def _dialog_text(lines: list[str]) -> str | None:
+    """Text des zuletzt geloggten titellosen Dialogs, sonst None."""
+    start = None
+    for i, line in enumerate(lines):
+        m = _STRUCTURE_START_RE.search(line)
+        if m and m.group(1) == _NO_TITLE:
+            start = i
+    if start is None:
+        return None
+    block: list[str] = []
+    for line in lines[start + 1 : start + 1 + _STRUCTURE_MAX_LINES]:
+        if "IBC: " in line:
+            break  # naechste IBC-Meldung beendet den Strukturblock
+        block.append(line)
+    # Der Block endet mit der letzten Komponente ("...}"); was danach kommt
+    # (Leerzeilen, socat-Fehler), gehoert nicht mehr dazu.
+    while block and not block[-1].rstrip().endswith("}"):
+        block.pop()
+    texts: list[str] = []
+    for m in _STRUCTURE_TEXT_RE.finditer("\n".join(block).strip("\n")):
+        raw = m.group(1).strip()
+        # JOptionPane mit Komponente als Message liefert nur deren toString.
+        if not raw or re.match(r"^[\w.$]+\[", raw):
+            continue
+        cleaned = _clean_dialog_text(raw)
+        if cleaned and cleaned not in texts:
+            texts.append(cleaned)
+    if not texts:
+        return None
+    return _clean_dialog_text(" ".join(texts))
+
+
+def diagnose_log(log_text: str) -> LogDiagnosis:
+    """Ordnet den Zustand nach dem letzten Login-Klick ein.
+
+    - Dialog "Second Factor Authentication" offen -> wartet auf 2FA.
+    - titelloser Dialog offen und kein "Configuration tasks completed"
+      -> haengt an Dialog nach Login (Text aus der IBC-Strukturausgabe).
+    - sonst unbekannt.
+    """
+    lines = log_text.splitlines()
+    login_idx = None
+    for i, line in enumerate(lines):
+        if _LOGIN_CLICK_RE.search(line):
+            login_idx = i
+    if login_idx is None:
+        return LogDiagnosis(DIAG_UNKNOWN)
+    segment = lines[login_idx + 1 :]
+
+    open_dialogs: dict[str, bool] = {}
+    config_done = False
+    for line in segment:
+        if _CONFIG_DONE in line:
+            config_done = True
+        m = _DIALOG_EVENT_RE.search(line)
+        if not m:
+            continue
+        title, event = m.group(1), m.group(2).strip()
+        if event == "Opened":
+            open_dialogs[title] = True
+        elif event == "Closed":
+            open_dialogs[title] = False
+
+    if open_dialogs.get(_2FA_TITLE):
+        return LogDiagnosis(DIAG_WAITING_2FA)
+    if open_dialogs.get(_NO_TITLE) and not config_done:
+        return LogDiagnosis(DIAG_STUCK_DIALOG, _dialog_text(segment))
+    return LogDiagnosis(DIAG_UNKNOWN)
+
+
 def check_stack(
     config: StackConfig,
     *,
     docker_inspect: DockerInspectFn,
     http_get: HttpGetFn,
+    docker_logs: DockerLogsFn | None = None,
 ) -> StackCheck:
     """Prueft einen Stack ueber beide Signale.
 
     Down = tws-Container nicht (healthy|none|running) ODER gateway nicht
     erreichbar. "starting" gilt NICHT als down (Container faehrt gerade
     hoch); erst ein verharrendes unhealthy ueber mehrere Laeufe loest aus.
+    Bei down und gesetztem ``docker_logs`` wird das tws-Log eingeordnet.
     """
     health = docker_inspect(config.tws_container)
     gateway_ok = http_get(config.health_url)
@@ -275,7 +442,18 @@ def check_stack(
         reasons.append(f"tws-Container={health}")
     if not gateway_ok:
         reasons.append("gateway /v1/health nicht erreichbar")
-    return StackCheck(config.name, False, health, gateway_ok, "; ".join(reasons))
+    diagnosis = None
+    if docker_logs is not None:
+        try:
+            diagnosis = diagnose_log(docker_logs(config.tws_container))
+        except Exception as exc:  # noqa: BLE001 - Zusatzbefund, nie eskalieren
+            print(
+                f"WARNUNG: tws-Log nicht auswertbar ({type(exc).__name__}).",
+                file=sys.stderr,
+            )
+    return StackCheck(
+        config.name, False, health, gateway_ok, "; ".join(reasons), diagnosis
+    )
 
 
 # ---- Aktionen -----------------------------------------------------------
@@ -604,6 +782,8 @@ def process_stack(
             st["consecutive_down"] = 0
             st["last_alert"] = None
             st["recreated_this_episode"] = False
+            st.pop("pre_recreate_finding", None)
+            st.pop("futile_recreate_alerted", None)
         return StackOutcome(
             stack=config.name, up=True,
             consecutive_down=int(st.get("consecutive_down", 0)),
@@ -621,20 +801,41 @@ def process_stack(
         # Noch unter Schwelle - nur zaehlen, kein Alarm (Schutz gegen Blips).
         return outcome
 
+    finding = check.diagnosis.kind if check.diagnosis else DIAG_UNKNOWN
+    label = check.diagnosis.label() if check.diagnosis else None
+
     # Schwelle erreicht: Paper heilen (einmal pro Episode), dann/sonst alarmieren.
     if config.is_paper and auto_recreate_paper and not st.get(
         "recreated_this_episode"
     ):
         if recreate(config.name):
             st["recreated_this_episode"] = True
+            st["pre_recreate_finding"] = finding
             outcome.recreated = True
 
-    if _should_alert(st, now, realert_hours):
+    # Haengt der neu erstellte Container am selben Befund wie vor dem
+    # Recreate, hilft ein Recreate nicht (BRO-0166). Das meldet ein
+    # einmaliger Alarm pro Episode, auch innerhalb des Re-Alert-Fensters.
+    recreate_futile = (
+        not outcome.recreated
+        and bool(st.get("recreated_this_episode"))
+        and finding != DIAG_UNKNOWN
+        and st.get("pre_recreate_finding") == finding
+    )
+    futile_due = recreate_futile and not st.get("futile_recreate_alerted")
+
+    if futile_due or _should_alert(st, now, realert_hours):
         prio = "urgent" if not config.is_paper else "high"
         if outcome.recreated:
             action = "Paper-tws wurde automatisch force-recreatet."
         elif not config.is_paper:
             action = "Manueller Recovery noetig (2FA am Handy) - siehe Runbook."
+        elif recreate_futile:
+            action = (
+                "Auto-Recreate lief bereits, der neue Container zeigt denselben "
+                "Befund - ein Recreate hilft nicht, bitte manuell prüfen "
+                "(Runbook tws-recovery.md, Gateway hängt an einem Dialog)."
+            )
         elif st.get("recreated_this_episode"):
             # Recreate lief in dieser Episode schon (Latch), half aber nicht
             # - NICHT als 'fehlgeschlagen' melden, sonst sucht der Operator
@@ -651,16 +852,19 @@ def process_stack(
             if command_topic_url and not config.is_paper
             else None
         )
+        finding_text = f" Befund: {label}." if label else ""
         sent = ntfy_send(
             f"broker-gateway {config.name}: tws DOWN",
             f"{config.name}-tws down seit {consecutive} Laeufen "
-            f"({check.reason}). {action}",
+            f"({check.reason}).{finding_text} {action}",
             prio,
             actions,
         )
         if sent:
             st["last_alert"] = now.isoformat()
             outcome.alerted = True
+            if recreate_futile:
+                st["futile_recreate_alerted"] = True
 
     return outcome
 
@@ -679,15 +883,22 @@ def run(
     recreate: RecreateFn,
     command_topic_url: str = "",
     version_check: VersionCheck | None = None,
+    docker_logs: DockerLogsFn | None = None,
 ) -> list[StackOutcome]:
     """Fuehrt einen Watchdog-Lauf ueber alle Stacks aus.
 
-    ``version_check`` None schaltet die taegliche Versionspruefung ab.
+    ``version_check`` None schaltet die taegliche Versionspruefung ab,
+    ``docker_logs`` None die Log-Auswertung bei down.
     """
     state = WatchdogState.load(state_file)
     outcomes: list[StackOutcome] = []
     for config in stacks:
-        check = check_stack(config, docker_inspect=docker_inspect, http_get=http_get)
+        check = check_stack(
+            config,
+            docker_inspect=docker_inspect,
+            http_get=http_get,
+            docker_logs=docker_logs,
+        )
         outcome = process_stack(
             config,
             check,
@@ -710,7 +921,9 @@ def run(
         if outcome.recovered:
             flags.append("recovered")
         suffix = f" [{','.join(flags)}]" if flags else ""
-        print(f"[{config.name}] {status}: {outcome.reason}{suffix}")
+        finding = check.diagnosis.label() if check.diagnosis else None
+        finding_suffix = f" - Befund: {finding}" if finding else ""
+        print(f"[{config.name}] {status}: {outcome.reason}{finding_suffix}{suffix}")
     if version_check is not None:
         try:
             check_image_version(
@@ -807,6 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
         auto_recreate_paper=not args.no_auto_recreate_paper,
         docker_inspect=_default_docker_inspect,
         http_get=_default_http_get,
+        docker_logs=_default_docker_logs,
         ntfy_send=_default_ntfy_send(args.ntfy_url),
         recreate=_default_recreate(args.recreate_script),
         command_topic_url=args.command_topic_url,
