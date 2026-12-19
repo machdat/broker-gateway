@@ -4,6 +4,34 @@ Alle bemerkenswerten Änderungen am Service. Format lose an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt;
 SemVer in `pyproject.toml`.
 
+## [2.23.0] - 2026-12-19 (Karte BRO-0165: tws-Image auf fester IB-Gateway-Version, veralteter Stand per ntfy)
+
+Am 17.12.2026 kündigte IBKR IB Gateway 10.45.1f ab. Beide tws-Container
+blieben am Versions-Dialog stehen, weil `compose.yaml` das wandernde Tag
+`stable` nannte und `docker compose up` ein vorhandenes Tag nie neu zieht:
+sieben Monate lief unbemerkt das Image vom 17.05.2026.
+
+- **Pin.** Das tws-Image heißt jetzt
+  `ghcr.io/gnzsnz/ib-gateway:${BG_TWS_IMAGE_TAG:-10.50.1l}`. 10.50.1l ist
+  das unveränderliche Patch-Tag mit demselben Digest wie `stable` am
+  19.12.2026 (Label `10.50`). Override je Stack per `BG_TWS_IMAGE_TAG`
+  in `.env`/`.env.paper`.
+- **Versionsprüfung im Watchdog.** `scripts/tws_watchdog.py` vergleicht
+  höchstens einmal pro Tag (UTC) das Label
+  `org.opencontainers.image.version` der laufenden tws-Container mit dem
+  Upstream-`stable` bei ghcr.io (anonymer Pull-Token) und meldet einen
+  Rückstand per ntfy mit Priorität `low`. Kein Pull, kein Recreate, kein
+  Einfluss auf den Exit-Code; eine fehlgeschlagene Abfrage meldet nichts.
+  Abschaltbar mit `BG_WATCHDOG_VERSION_CHECK=0` bzw. `--no-version-check`.
+- **Runbook.** `docs/runbooks/tws-recovery.md` Abschnitt 7 beschreibt
+  Versionswechsel (Pull, dann das bestehende Recreate-Skript) und Rollback;
+  der Versions-Dialog steht als bekannte Ausfallursache in Abschnitt 1.
+  Die Recreate-Skripte sind funktional unverändert (Hinweis im Kopf, dass
+  sie nicht pullen).
+- **Ausrollen.** Kein neues gateway-Image. Auf cma-pi-1 in beiden Clones
+  `git pull`, dann tws einmal recreaten, damit der Container unter dem
+  gepinnten Tag läuft (Digest unverändert, Live mit 2FA).
+
 ## [2.22.1] - 2026-11-25 (Karte BRO-0159: /v1/trades ohne offenen Hang)
 
 `GET /v1/trades` konnte unbegrenzt hängen, wenn die TWS die Antwort auf

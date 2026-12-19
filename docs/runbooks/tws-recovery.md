@@ -31,10 +31,19 @@ curl -s -H "Authorization: Bearer $TOK" http://localhost:4000/v1/internal/tws-he
 |---------|---------|---------------|
 | Socket abgerissen, Listener **lebt** | TWS-Neustart, Netz-Blip | ✅ ib_async-Reconnect (v2.5.3) heilt autonom |
 | IB-Gateway-Java-Prozess **tot** (Listener weg) | Crash/OOM/IBKR-Kick/Saturday-Reset | ❌ Reconnect laeuft ins Leere (kein Listener) → **force-recreate noetig** |
+| Login haengt am **Versions-Dialog**, Listener kommt nie hoch | IBKR hat die laufende IB-Gateway-Version abgekuendigt | ❌ auch ein force-recreate startet dieselbe alte Version → **Versionswechsel nach Abschnitt 7** |
 
 Der zweite Fall ist der Vorfall vom 22.–28.06.2026: ~6 Tage Live unbemerkt
 down, weil der Listener-Prozess gestorben war und es weder Auto-Recreate
 noch Alarm gab.
+
+Die dritte Zeile ist der Vorfall vom 17.–19.12.2026: IBKR kuendigte
+10.45.1f ab, beide tws-Container blieben am Versions-Dialog stehen, das
+gateway loggte zwei Tage nur "TWS-Connect-Versuch fehlgeschlagen". Pruefen:
+
+```bash
+docker inspect -f '{{.Config.Image}} {{index .Config.Labels "org.opencontainers.image.version"}}' broker-gateway-tws broker-gateway-paper-tws
+```
 
 ## 2. Manueller Recovery
 
@@ -97,6 +106,11 @@ geprueft (Docker-Health + `GET /v1/health`). Bei **dauerhaftem** Down
 - **Live:** nur Alarm (2FA-Constraint) → manueller Recovery nach Schritt 2.
 - **Recovery:** wird ein zuvor alarmierter Stack wieder healthy, kommt ein
   „WIEDER OK"-Push und der Zustand wird zurueckgesetzt.
+- **IB-Gateway-Version** (Karte `BRO-0165`): hoechstens einmal pro Tag
+  (UTC) vergleicht der Watchdog die Version der laufenden tws-Container
+  mit dem aktuellen Upstream-`stable` und schickt bei Rueckstand eine
+  ntfy-Meldung mit Prioritaet `low`. Kein Pull, kein Recreate, kein
+  Einfluss auf den Exit-Code; Details in Abschnitt 7.
 
 State liegt in `/var/lib/broker-gateway/tws-watchdog-state.json`, Logs in
 `/var/log/tws-watchdog.log`.
@@ -139,6 +153,7 @@ curl -d "tws-watchdog Smoke-Test" "$BG_WATCHDOG_NTFY_URL"
 | `BG_WATCHDOG_NTFY_URL` | – (Pflicht) | ntfy-Topic-URL |
 | `BG_WATCHDOG_DOWN_THRESHOLD` | `2` | konsekutive 15-min-Laeufe vor Alarm |
 | `BG_WATCHDOG_REALERT_HOURS` | `6` | Mindestabstand zwischen Alarmen |
+| `BG_WATCHDOG_VERSION_CHECK` | `1` | `0` schaltet die taegliche Versionspruefung ab (CLI `--no-version-check`) |
 
 ## 4. Remote-Restart Live (ntfy-Command-Loop)
 
@@ -291,3 +306,109 @@ docker logs broker-gateway-tws > /tmp/tws-crash-$(date +%Y%m%d-%H%M).log 2>&1
 
 Verwandt: [`03-deployment.md`](../03-deployment.md) (Deploy/Restart),
 Memory `project_live_recovery_workflow`.
+
+## 7. IB-Gateway-Version: Pin, Wechsel, Rollback
+
+**Karte:** `BRO-0165`
+
+### Warum gepinnt
+
+`compose.yaml` nennt das tws-Image mit fester Version:
+`ghcr.io/gnzsnz/ib-gateway:${BG_TWS_IMAGE_TAG:-10.50.1l}`. Das ist die
+einzige Stelle im Repo, an der die Version steht; je Stack ueberschreibt
+`BG_TWS_IMAGE_TAG` in der `.env` (Live) bzw. `.env.paper` (Paper) den
+Default. Frueher stand dort das wandernde Tag `stable`. `docker compose up`
+zieht ein lokal vorhandenes Tag aber nie neu, deshalb lief bis Dezember
+2026 sieben Monate lang das Image vom 17.05.2026 (10.45.1f), ohne dass es
+jemand bemerkte. Als IBKR 10.45.1f am 17.12.2026 abkuendigte, blieben beide
+Logins am Versions-Dialog haengen (bekannte Ausfallursache, siehe
+Abschnitt 1).
+
+Das Patch-Tag (`10.50.1l`) ist unveraenderlich; das Tag `10.50` waere
+wieder ein wanderndes Tag ueber alle 10.50-Patches. Stand 19.12.2026 zeigen
+`stable`, `10.50` und `10.50.1l` bei ghcr.io auf denselben Digest
+(`sha256:4fd5f2c8e791…`), Label `org.opencontainers.image.version=10.50`.
+`latest` ist der Beta-Kanal (10.54) und keine Referenz.
+
+### Wann wechseln
+
+Der Watchdog meldet einmal taeglich per ntfy (Prioritaet `low`), wenn die
+Version eines tws-Containers hinter dem Upstream-`stable` liegt. Verglichen
+wird das Image-Label, das gnzsnz als Major.Minor fuehrt (`10.50`);
+Patch-Stande innerhalb derselben Minor-Version (10.50.1l → 10.50.1m) loesen
+keine Meldung aus. Schlaegt die Abfrage bei ghcr.io fehl, gibt es keine
+Meldung, und der Watchdog prueft erst am naechsten Tag wieder.
+
+Verfuegbare Tags und den aktuellen `stable`-Digest ansehen:
+
+```bash
+TOKEN=$(curl -s "https://ghcr.io/token?scope=repository:gnzsnz/ib-gateway:pull&service=ghcr.io" | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
+ACCEPT="application/vnd.oci.image.index.v1+json"
+curl -s -H "Authorization: Bearer $TOKEN" https://ghcr.io/v2/gnzsnz/ib-gateway/tags/list?n=2000
+for tag in stable 10.50.1l; do
+  curl -sI -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" \
+    https://ghcr.io/v2/gnzsnz/ib-gateway/manifests/$tag | grep -i docker-content-digest
+done
+```
+
+Als neues Ziel das Patch-Tag nehmen, das denselben Digest wie `stable` hat.
+
+### Ablauf Versionswechsel
+
+Ein Versionswechsel ist immer ein bewusster Schritt des Betreibers: der
+Watchdog pullt und recreatet nie, und ein Live-Recreate kostet eine
+2FA-Bestaetigung. Paper zuerst, Live danach.
+
+```bash
+# 0. Voriges Tag notieren (Rollback-Ziel).
+docker inspect -f '{{.Config.Image}}' broker-gateway-paper-tws broker-gateway-tws
+
+# 1. Neue Version festlegen: im Repo den Default in compose.yaml anheben
+#    (Branch + PR wie jede Aenderung, danach git pull in BEIDEN Clones
+#    /mnt/ssd/broker-gateway und /mnt/ssd/broker-gateway-paper) ODER je
+#    Stack BG_TWS_IMAGE_TAG=<tag> in .env (Live) / .env.paper setzen.
+
+# 2. Image einmal ziehen (beide Stacks teilen den lokalen Image-Store).
+#    Entspricht "docker compose pull tws", braucht aber keine Compose-
+#    Interpolation der Pflichtvariablen aus /etc/default/broker-gateway-*.
+docker pull ghcr.io/gnzsnz/ib-gateway:<tag>
+
+# 3. Paper: das bestehende Recreate-Skript.
+./ops/recreate-tws.sh paper
+docker inspect -f '{{.State.Health.Status}} {{index .Config.Labels "org.opencontainers.image.version"}}' broker-gateway-paper-tws
+
+# 4. Live: GENAU EIN Recreate mit 2FA am Handy.
+BG_ALLOW_LIVE_RECREATE=yes ./ops/recreate-tws-live.sh
+# -> IB Key am Handy bestaetigen, danach connected=true pruefen (Abschnitt 1).
+```
+
+`ops/recreate-tws.sh` und `ops/recreate-tws-live.sh` pullen selbst nicht:
+sie starten das Image, das `compose.yaml` bzw. `BG_TWS_IMAGE_TAG` nennt
+und das lokal liegt. Ein Recreate mit unveraendertem Tag startet also
+dasselbe alte Image. Fehlt das neue Tag lokal, zieht `docker compose up`
+es erst waehrend des Recreate; bei Live verlaengert das die Zeit bis zum
+2FA-Push. Deshalb vorher ziehen.
+
+Nach dem Wechsel in cma-infra `deploy/stacks.yml` das Image beider
+tws-Container (`broker-gateway`, `broker-gateway-paper`) nachziehen.
+
+### Rollback
+
+Startet die neue Version nicht sauber (Container bleibt `unhealthy`,
+Login-Fehler im `docker logs`), auf das vorige Tag zurueck:
+
+```bash
+# Paper: BG_TWS_IMAGE_TAG=<voriges-tag> in .env.paper, dann
+./ops/recreate-tws.sh paper
+# Live: BG_TWS_IMAGE_TAG=<voriges-tag> in .env, dann
+BG_ALLOW_LIVE_RECREATE=yes ./ops/recreate-tws-live.sh
+```
+
+Das vorige Image liegt nach dem Wechsel noch lokal, ein Pull ist fuer den
+Rollback nicht noetig. Vor `docker image prune` deshalb warten, bis die
+neue Version einige Tage stabil laeuft. Auf cma-pi-1 liegt das alte
+10.45.1f-Image seit 19.12.2026 zusaetzlich als
+`ghcr.io/gnzsnz/ib-gateway:10.45.1f-rollback`; ein Rollback dorthin hilft
+aber nur, solange IBKR die Version noch annimmt. Nach dem Rollback die
+Ursache klaeren und den Default in `compose.yaml` nicht auf ein
+abgekuendigtes Tag zuruecksetzen.

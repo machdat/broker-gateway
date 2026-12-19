@@ -16,6 +16,11 @@
 # Aufruf:
 #   ./ops/recreate-tws.sh paper
 
+# Kein Pull: das Skript startet das Image neu, das compose.yaml bzw.
+# BG_TWS_IMAGE_TAG nennt und das lokal liegt. Ein Versionswechsel ist ein
+# bewusster Schritt davor (docker compose pull tws), siehe
+# docs/runbooks/tws-recovery.md Abschnitt 7 (Karte BRO-0165).
+
 set -euo pipefail
 
 ENV_NAME="${1:-}"
