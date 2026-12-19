@@ -4,6 +4,28 @@ Alle bemerkenswerten Änderungen am Service. Format lose an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt;
 SemVer in `pyproject.toml`.
 
+## [2.24.1] - 2026-12-19 (Karte BRO-0168: eine Versionsnummer für Health, Paket und Image)
+
+Nach dem Ausrollen von v1.1.0 meldete `GET /v1/health` auf beiden Stacks
+`2.22.0`, und die gateway-Container liefen als `broker-gateway:2.22.0`,
+obwohl `pyproject.toml` 2.24.0 nannte.
+
+- **Version nur in `pyproject.toml`.** `broker_gateway.__version__` liest
+  die Version aus den Paket-Metadaten (`importlib.metadata`), ohne
+  Installation aus `pyproject.toml` neben `src/`. Das Literal in
+  `src/broker_gateway/__init__.py` ist weg. `GET /v1/health` und die
+  FastAPI-Version folgen damit `pyproject.toml`, das Antwortformat bleibt.
+- **Image-Tag unter Test.** Der Tag des gateway-Image in `compose.yaml`
+  bleibt ein Literal, damit `docker compose` ohne Zusatzvariable baut und
+  startet. `tests/test_version.py` vergleicht ihn mit `pyproject.toml`
+  und wird bei Abweichung rot, ebenso bei einem Versions-Literal in
+  `__init__.py` oder einer anderen Version in `/v1/health`.
+- **Ausrollen.** Neues gateway-Image auf beiden Stacks, nur der
+  gateway-Service (`--nur gateway`), tws bleibt unberührt.
+  Ein lokales Editable-Install nach dem Bump neu installieren
+  (`pip install -e .`), sonst meldet es die alte Version und
+  `tests/test_version.py` wird rot.
+
 ## [2.24.0] - 2026-12-19 (Karte BRO-0166: tws-Watchdog nennt den Grund, wenn das IB Gateway an einem Dialog hängt)
 
 Beim Ausfall vom 17. bis 19.12.2026 meldete der Watchdog nur „tws
