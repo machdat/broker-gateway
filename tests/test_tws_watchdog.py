@@ -1230,3 +1230,65 @@ class TestDefaultDockerLogs:
 
         monkeypatch.setattr(wd.subprocess, "run", _fake)
         assert wd._default_docker_logs("x") == ""
+
+
+class TestComposeLogStructure:
+    """Der command-Vorlauf in compose.yaml setzt LogStructure im Template
+    (BRO-0166). Gefahren gegen ein Ersatz-Template und ein Ersatz-run.sh."""
+
+    def _command(self) -> list[str]:
+        yaml = pytest.importorskip("yaml")
+        text = (_REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+        tws = yaml.safe_load(text)["services"]["tws"]
+        env = dict(e.split("=", 1) for e in tws["environment"])
+        assert env["LOG_STRUCTURE_SCOPE"] == "${BG_TWS_LOG_STRUCTURE_SCOPE:-untitled}"
+        assert env["LOG_STRUCTURE_WHEN"] == "${BG_TWS_LOG_STRUCTURE_WHEN:-open}"
+        # docker compose macht aus $$ ein $.
+        return [part.replace("$$", "$") for part in tws["command"]]
+
+    def _run(self, tmp_path: Path, *, template_exists: bool = True):
+        import os
+        import shutil
+        import subprocess
+
+        if not shutil.which("bash"):
+            pytest.skip("bash nicht verfuegbar")
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        run_sh = scripts / "run.sh"
+        run_sh.write_text('#!/bin/bash\necho "TMPL=$IBC_INI_TMPL"\ncat "$IBC_INI_TMPL"\n')
+        run_sh.chmod(0o755)
+        tmpl = tmp_path / "config.ini.tmpl"
+        if template_exists:
+            tmpl.write_text(
+                "# LogStructureScope=known im Kommentar bleibt\n"
+                "IbLoginId=${TWS_USERID}\n"
+                "LogStructureScope=known\n"
+                "LogStructureWhen=never\n"
+            )
+        env = {
+            **os.environ,
+            "IBC_INI_TMPL": str(tmpl),
+            "SCRIPT_PATH": str(scripts),
+            "LOG_STRUCTURE_SCOPE": "untitled",
+            "LOG_STRUCTURE_WHEN": "open",
+        }
+        return subprocess.run(
+            self._command(), capture_output=True, text=True, env=env, timeout=30
+        )
+
+    def test_sets_log_structure_in_template_copy(self, tmp_path: Path) -> None:
+        r = self._run(tmp_path)
+        assert r.returncode == 0, r.stderr
+        assert "TMPL=/tmp/ibc-config.ini.tmpl" in r.stdout
+        assert "\nLogStructureScope=untitled\n" in r.stdout
+        assert "\nLogStructureWhen=open\n" in r.stdout
+        assert "# LogStructureScope=known im Kommentar bleibt" in r.stdout
+        assert "IbLoginId=${TWS_USERID}" in r.stdout  # envsubst macht run.sh
+        # Original-Template unveraendert.
+        assert "LogStructureWhen=never" in (tmp_path / "config.ini.tmpl").read_text()
+
+    def test_missing_template_still_starts_run_sh(self, tmp_path: Path) -> None:
+        r = self._run(tmp_path, template_exists=False)
+        assert f"TMPL={tmp_path / 'config.ini.tmpl'}" in r.stdout
+        assert "Original-Template" in r.stdout

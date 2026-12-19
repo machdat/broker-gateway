@@ -151,6 +151,27 @@ services:
       - READ_ONLY_API=${BG_TWS_READ_ONLY:-yes}
       - BYPASS_WARNING=yes
       - TIME_ZONE=Europe/Vienna
+      # IBC-Strukturlogging (Karte BRO-0166): IBC loggt beim Oeffnen eines
+      # titellosen Dialogs dessen Fensterstruktur samt Text ins docker log.
+      # So nennt der tws-watchdog den Text eines Dialogs, an dem der Login
+      # haengt (17.12.2026: Versions-Dialog, sonst nur "detected dialog
+      # entitled: ** no title **"). Das gnzsnz-Template hat dafuer keine
+      # Variable (LogStructureScope=known, LogStructureWhen=never fest),
+      # deshalb setzt das command unten die Werte in einer Kopie des
+      # Templates. "untitled" + "open" = nur titellose Dialoge, je einmal.
+      # Abschalten: BG_TWS_LOG_STRUCTURE_WHEN=never.
+      - LOG_STRUCTURE_SCOPE=${BG_TWS_LOG_STRUCTURE_SCOPE:-untitled}
+      - LOG_STRUCTURE_WHEN=${BG_TWS_LOG_STRUCTURE_WHEN:-open}
+    # Ersetzt das Image-CMD (/home/ibgateway/scripts/run.sh) durch einen
+    # Vorlauf, der die beiden LogStructure-Zeilen in einer Kopie von
+    # $IBC_INI_TMPL setzt und dann run.sh startet (envsubst erzeugt daraus
+    # wie gewohnt config.ini). Scheitert die Kopie, startet run.sh mit dem
+    # Original-Template - der Login haengt nie an diesem Vorlauf. `$$` =
+    # Container-Shell-Variable (nicht von docker compose interpoliert).
+    command:
+      - "bash"
+      - "-c"
+      - 'tmpl=/tmp/ibc-config.ini.tmpl; if sed -e "s/^LogStructureScope=.*/LogStructureScope=$$LOG_STRUCTURE_SCOPE/" -e "s/^LogStructureWhen=.*/LogStructureWhen=$$LOG_STRUCTURE_WHEN/" "$$IBC_INI_TMPL" > "$$tmpl"; then export IBC_INI_TMPL="$$tmpl"; else echo ".> LogStructure nicht gesetzt, Original-Template"; fi; exec "$$SCRIPT_PATH/run.sh"'
     # Kein ports-Block: VNC ist im Default-Stack aus (Karte 9b4d8982 +
     # c44f7d12). Wer wirklich VNC-Inspect braucht, legt ein
     # compose.tws-vnc-debug.yaml lokal in /mnt/ssd/broker-gateway/ ab
