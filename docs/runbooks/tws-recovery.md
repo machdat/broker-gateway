@@ -32,6 +32,7 @@ curl -s -H "Authorization: Bearer $TOK" http://localhost:4000/v1/internal/tws-he
 | Socket abgerissen, Listener **lebt** | TWS-Neustart, Netz-Blip | ✅ ib_async-Reconnect (v2.5.3) heilt autonom |
 | IB-Gateway-Java-Prozess **tot** (Listener weg) | Crash/OOM/IBKR-Kick/Saturday-Reset | ❌ Reconnect laeuft ins Leere (kein Listener) → **force-recreate noetig** |
 | Login haengt am **Versions-Dialog**, Listener kommt nie hoch | IBKR hat die laufende IB-Gateway-Version abgekuendigt | ❌ auch ein force-recreate startet dieselbe alte Version → **Versionswechsel nach Abschnitt 7** |
+| Login haengt an einem **anderen Dialog** nach dem Login | je nach Dialogtext | ❌ Recreate hilft nicht → **Abschnitt 8** |
 
 Der zweite Fall ist der Vorfall vom 22.–28.06.2026: ~6 Tage Live unbemerkt
 down, weil der Listener-Prozess gestorben war und es weder Auto-Recreate
@@ -111,6 +112,10 @@ geprueft (Docker-Health + `GET /v1/health`). Bei **dauerhaftem** Down
   mit dem aktuellen Upstream-`stable` und schickt bei Rueckstand eine
   ntfy-Meldung mit Prioritaet `low`. Kein Pull, kein Recreate, kein
   Einfluss auf den Exit-Code; Details in Abschnitt 7.
+- **Befund aus dem tws-Log** (Karte `BRO-0166`): bei Down nennt der
+  Alarm, ob tws auf 2FA wartet oder nach dem Login an einem Dialog hängt
+  (mit Dialogtext), und nach einem erfolglosen Paper-Recreate einmal, dass
+  ein Recreate nicht hilft. Details in Abschnitt 8.
 
 State liegt in `/var/lib/broker-gateway/tws-watchdog-state.json`, Logs in
 `/var/log/tws-watchdog.log`.
@@ -412,3 +417,98 @@ neue Version einige Tage stabil laeuft. Auf cma-pi-1 liegt das alte
 aber nur, solange IBKR die Version noch annimmt. Nach dem Rollback die
 Ursache klaeren und den Default in `compose.yaml` nicht auf ein
 abgekuendigtes Tag zuruecksetzen.
+
+## 8. Gateway hängt an einem Dialog
+
+**Karte:** `BRO-0166`
+
+Leitbild: tws bleibt `unhealthy`, das Login selbst war aber erfolgreich.
+Im IBC-Log (`docker logs <stack>-tws`) steht nach `Click button: Log In`
+bzw. `Click button: Paper Log In` nur noch
+
+```text
+IBC: detected dialog entitled: ** no title **; event=Opened
+```
+
+danach endlos socat-Fehler `Connection refused` auf 4001/4002, und ein
+`Configuration tasks completed` fehlt. `launcher.log` im Container meldet
+dabei `Authentication complete`. IB Gateway wartet auf einen Klick in
+einem Fenster, das niemand sieht. Ein Recreate startet dasselbe Image und
+läuft in denselben Dialog (Paper-Auto-Recovery am 17.12.2026 23:15 UTC).
+
+### Was der Watchdog meldet
+
+Ist ein Stack down, liest `scripts/tws_watchdog.py` die letzten
+20 000 Zeilen von `docker logs` des tws-Containers und ordnet den Abschnitt
+nach dem letzten Login-Klick ein. Der Befund steht im ntfy-Text:
+
+| Befund im Alarm | Bedingung im Log |
+|-----------------|------------------|
+| `wartet auf 2FA (Dialog Second Factor Authentication offen)` | Dialog `Second Factor Authentication` geöffnet, nicht geschlossen |
+| `hängt an Dialog nach Login: "<Dialogtext>"` | titelloser Dialog offen, kein `Configuration tasks completed` |
+| kein Befund, Text wie bisher | alles andere |
+
+Den Dialogtext kennt der Watchdog nur, weil IBC die Fensterstruktur
+titelloser Dialoge beim Öffnen loggt: `compose.yaml` setzt dafür im
+tws-Service `LOG_STRUCTURE_SCOPE=untitled` und `LOG_STRUCTURE_WHEN=open`
+(Override per `BG_TWS_LOG_STRUCTURE_SCOPE`/`BG_TWS_LOG_STRUCTURE_WHEN`,
+abschalten mit `BG_TWS_LOG_STRUCTURE_WHEN=never`). Das gnzsnz-Template hat
+für diese beiden IBC-Einstellungen keine Variable. Deshalb ersetzt ein
+`command`-Vorlauf die Zeilen in einer Kopie des Templates und startet dann
+das Image-eigene `run.sh`. Die Einstellung wirkt erst nach einem Recreate
+des tws-Containers. Ohne sie meldet der Watchdog
+`hängt an Dialog nach Login (Dialogtext nicht im Log)`.
+
+Übernommen werden nur Texte aus Labels, Textbereichen (`JTextArea`,
+`JTextPane`) und Meldungsboxen, ohne HTML und auf 300 Zeichen gekürzt. Kontonummern
+(`U…`, `DU…`, `F…`, `DF…`) ersetzt der Watchdog durch `[Konto]`,
+einzeilige Eingabefelder (`JTextField`, Passwortfelder) liest er nie.
+
+Hängt der Paper-Container nach dem Auto-Recreate am selben Befund wie
+vorher, kommt im nächsten Lauf, auch innerhalb des Re-Alarm-Fensters,
+einmal pro Down-Episode ein Alarm mit dem Satz `ein Recreate hilft nicht`.
+Ein weiterer Recreate folgt nicht, und der Watchdog klickt nie auf
+Dialoge. Live bleibt beim reinen Alarm.
+
+### Vorgehen (wie am 19.12.2026)
+
+1. **Log lesen.** Den Befund im Alarm gegen das Log prüfen und das Log
+   sichern, bevor irgendetwas recreatet wird (Abschnitt 6):
+
+   ```bash
+   docker logs --tail 300 broker-gateway-paper-tws 2>&1 | grep -v socat
+   docker logs broker-gateway-paper-tws > /tmp/tws-dialog-$(date +%Y%m%d-%H%M).log 2>&1
+   ```
+
+   Steht ein Strukturblock `Window structure for dialog entitled: ** no
+   title **` im Log, ist der Dialogtext dort zu lesen, weiter mit Schritt 3.
+
+2. **Bildschirmfoto des Xvfb**, wenn der Text nicht im Log steht (etwa ein
+   Container, der vor `BRO-0166` erstellt wurde). Ein Hilfscontainer im
+   Netz-Namensraum des tws-Containers erreicht dessen X-Display `:1`, der
+   tws-Container selbst bleibt unberührt:
+
+   ```bash
+   mkdir -p /tmp/xwd && docker run --rm --network=container:broker-gateway-paper-tws \
+     -e DISPLAY=:1 -v /tmp/xwd:/out alpine \
+     sh -c 'apk add --no-cache xwd >/dev/null && xwd -root -silent -out /out/screen.xwd'
+   # Umwandeln nach PNG, z.B. mit ImageMagick:
+   convert /tmp/xwd/screen.xwd /tmp/xwd/screen.png
+   ```
+
+   Das Bild zeigt den offenen Dialog samt Text. Die Bilder vom 19.12.2026
+   liegen bei Christian unter
+   `Documents/Claude/Projects/Broker-Gateway/broker-gateway/diagnose-2026-12-19`.
+
+3. **Ursache nach Dialogtext beheben**, nicht durch weiteres Recreaten:
+   - `The version of the application you are running, … is no longer
+     supported`: IBKR hat die IB-Gateway-Version abgekündigt.
+     Versionswechsel nach Abschnitt 7.
+   - Unbekannter Text: nicht raten. Am 17.12.2026 fiel der Verdacht zuerst
+     auf ein geschlossenes Paper-Konto, die Ursache war der Versions-Dialog.
+     Bei Bedarf einmal per VNC-Debug-Override (Kommentar in `compose.yaml`
+     beim tws-Service) hinsehen, dann Folgekarte.
+
+4. **Verifizieren.** Nach dem Recreate muss im Log
+   `Configuration tasks completed` erscheinen und der Container `healthy`
+   werden (Abschnitt 1); der Watchdog schickt danach „WIEDER OK“.
