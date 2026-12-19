@@ -68,7 +68,7 @@ services:
         condition: service_healthy
 
   # ---------------------------------------------------------------------------
-  # IB Gateway via gnzsnz/ib-gateway:stable (TWS-Socket-API, Karte 5).
+  # IB Gateway via gnzsnz/ib-gateway (TWS-Socket-API, Karte 5).
   #
   # gnzsnz/ib-gateway packt das offizielle IB Gateway 10.x mit IBC
   # (Interactive Brokers Controller) + Xvfb in ein headless-faehiges
@@ -89,7 +89,14 @@ services:
   # Session, IBC restarted automatisch und triggert wieder 2FA.
   # ---------------------------------------------------------------------------
   tws:
-    image: ghcr.io/gnzsnz/ib-gateway:stable
+    # Feste IB-Gateway-Version (Karte BRO-0165), Override je Stack per
+    # BG_TWS_IMAGE_TAG in der .env. KEIN schwebendes "stable": compose up
+    # zieht ein vorhandenes Tag nie neu, so lief 7 Monate unbemerkt 10.45.1f
+    # bis zur IBKR-Abkuendigung am 17.12.2026 (Login haengt am Versions-
+    # Dialog). 10.50.1l = derselbe Digest wie stable am 19.12.2026.
+    # Versionswechsel + Rollback: docs/runbooks/tws-recovery.md Abschnitt 7.
+    # Der tws-watchdog meldet einmal taeglich per ntfy, wenn stable weiter ist.
+    image: ghcr.io/gnzsnz/ib-gateway:${BG_TWS_IMAGE_TAG:-10.50.1l}
     container_name: ${COMPOSE_PROJECT_NAME:-broker-gateway}-tws
     restart: unless-stopped
     environment:

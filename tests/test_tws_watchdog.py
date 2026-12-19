@@ -82,6 +82,7 @@ def _run(
     realert_hours: float = 6.0,
     auto_recreate_paper: bool = True,
     command_topic_url: str = "",
+    version_check: "wd.VersionCheck | None" = None,
 ):
     return wd.run(
         stacks=stacks,
@@ -95,6 +96,7 @@ def _run(
         ntfy_send=ntfy,
         recreate=recreate,
         command_topic_url=command_topic_url,
+        version_check=version_check,
     )
 
 
@@ -511,3 +513,294 @@ class TestLiveDownActionButton:
         )
         assert "WIEDER OK" in ntfy.calls[-1][0]
         assert ntfy.calls[-1][3] is None  # Recovery-Push ohne Button
+
+
+# ---- Versionspruefung gegen Upstream-stable (Karte BRO-0165) -------------
+
+
+_ALL_UP_INSPECT = {"live-tws": "healthy", "paper-tws": "healthy"}
+_ALL_UP_HTTP = {"http://live/v1/health": True, "http://paper/v1/health": True}
+
+
+def _versions(local: dict[str, str | None], upstream):
+    """VersionCheck-Fake; ``upstream`` ist ein Wert oder eine Exception."""
+
+    def _upstream():
+        if isinstance(upstream, Exception):
+            raise upstream
+        return upstream
+
+    return wd.VersionCheck(
+        local_version=lambda container: local.get(container),
+        upstream_version=_upstream,
+    )
+
+
+def _version_calls(ntfy: _Ntfy) -> list[tuple[str, str, str, str | None]]:
+    return [c for c in ntfy.calls if "Version" in c[0]]
+
+
+class TestVersionCheck:
+    def _run_up(self, tmp_path: Path, ntfy: _Ntfy, vc, now: datetime = _NOW):
+        return _run(
+            _stacks(),
+            state_file=tmp_path / "s.json",
+            now=now,
+            inspect_map=_ALL_UP_INSPECT,
+            http_map=_ALL_UP_HTTP,
+            ntfy=ntfy,
+            recreate=_Recreate(),
+            version_check=vc,
+        )
+
+    def test_outdated_alerts_once_per_day_low_priority(self, tmp_path: Path) -> None:
+        ntfy = _Ntfy()
+        vc = _versions({"live-tws": "10.45", "paper-tws": "10.45"}, "10.50")
+        self._run_up(tmp_path, ntfy, vc)
+        self._run_up(tmp_path, ntfy, vc, now=_NOW + timedelta(minutes=15))
+        self._run_up(tmp_path, ntfy, vc, now=_NOW + timedelta(hours=11, minutes=59))
+        calls = _version_calls(ntfy)
+        assert len(calls) == 1
+        title, message, priority, actions = calls[0]
+        assert priority == "low"
+        assert actions is None
+        assert "live=10.45" in message and "paper=10.45" in message
+        assert "stable=10.50" in message
+        # Naechster Tag (UTC) -> wieder genau eine Meldung.
+        self._run_up(tmp_path, ntfy, vc, now=_NOW + timedelta(hours=12))
+        assert len(_version_calls(ntfy)) == 2
+
+    def test_equal_version_no_alert(self, tmp_path: Path) -> None:
+        ntfy = _Ntfy()
+        self._run_up(
+            tmp_path, ntfy, _versions({"live-tws": "10.50", "paper-tws": "10.50"}, "10.50")
+        )
+        assert ntfy.calls == []
+
+    def test_local_newer_than_upstream_no_alert(self, tmp_path: Path) -> None:
+        ntfy = _Ntfy()
+        self._run_up(
+            tmp_path, ntfy, _versions({"live-tws": "10.54", "paper-tws": "10.50.1l"}, "10.50")
+        )
+        assert ntfy.calls == []
+
+    def test_only_outdated_stack_named(self, tmp_path: Path) -> None:
+        ntfy = _Ntfy()
+        self._run_up(
+            tmp_path, ntfy, _versions({"live-tws": "10.50", "paper-tws": "10.45.1f"}, "10.50")
+        )
+        (call,) = _version_calls(ntfy)
+        assert "paper=10.45.1f" in call[1]
+        assert "live=" not in call[1]
+
+    def test_patch_suffix_compares_by_letter(self) -> None:
+        assert wd.parse_version("10.45.1f") < wd.parse_version("10.45.1g")
+        assert wd.parse_version("10.45") < wd.parse_version("10.50")
+        assert wd.parse_version("10.9") < wd.parse_version("10.10")
+
+    @pytest.mark.parametrize("raw", ["", None, "stable", "10.", "10.x.1", "<no value>"])
+    def test_unparsable_version_is_none(self, raw) -> None:
+        assert wd.parse_version(raw) is None
+
+    @pytest.mark.parametrize("upstream", [None, "", "garbage", RuntimeError("boom")])
+    def test_upstream_failure_no_alert(self, tmp_path: Path, upstream) -> None:
+        ntfy = _Ntfy()
+        outcomes = self._run_up(
+            tmp_path, ntfy, _versions({"live-tws": "10.45", "paper-tws": "10.45"}, upstream)
+        )
+        assert ntfy.calls == []
+        assert all(o.up for o in outcomes)
+
+    def test_local_unknown_no_alert(self, tmp_path: Path) -> None:
+        ntfy = _Ntfy()
+        self._run_up(tmp_path, ntfy, _versions({}, "10.50"))
+        assert ntfy.calls == []
+
+    def test_local_lookup_raises_no_alert(self, tmp_path: Path) -> None:
+        ntfy = _Ntfy()
+
+        def _boom(container: str) -> str:
+            raise RuntimeError("docker kaputt")
+
+        vc = wd.VersionCheck(local_version=_boom, upstream_version=lambda: "10.50")
+        self._run_up(tmp_path, ntfy, vc)
+        assert ntfy.calls == []
+
+    def test_failed_push_retries_same_day(self, tmp_path: Path) -> None:
+        vc = _versions({"live-tws": "10.45", "paper-tws": "10.50"}, "10.50")
+        failing = _Ntfy(ok=False)
+        self._run_up(tmp_path, failing, vc)
+        assert len(_version_calls(failing)) == 1
+        ntfy = _Ntfy()
+        self._run_up(tmp_path, ntfy, vc, now=_NOW + timedelta(minutes=15))
+        assert len(_version_calls(ntfy)) == 1
+
+    def test_checks_at_most_once_per_day(self, tmp_path: Path) -> None:
+        calls: list[int] = []
+
+        def _upstream() -> str:
+            calls.append(1)
+            return "10.50"
+
+        vc = wd.VersionCheck(local_version=lambda c: "10.50", upstream_version=_upstream)
+        ntfy = _Ntfy()
+        self._run_up(tmp_path, ntfy, vc)
+        self._run_up(tmp_path, ntfy, vc, now=_NOW + timedelta(minutes=15))
+        assert len(calls) == 1
+        self._run_up(tmp_path, ntfy, vc, now=_NOW + timedelta(days=1))
+        assert len(calls) == 2
+
+    def test_failed_upstream_counts_as_daily_check(self, tmp_path: Path) -> None:
+        calls: list[int] = []
+
+        def _upstream():
+            calls.append(1)
+            return None
+
+        vc = wd.VersionCheck(local_version=lambda c: "10.45", upstream_version=_upstream)
+        self._run_up(tmp_path, _Ntfy(), vc)
+        self._run_up(tmp_path, _Ntfy(), vc, now=_NOW + timedelta(minutes=15))
+        assert len(calls) == 1  # kein Haemmern auf ghcr.io im Ausfall
+
+    def test_disabled_never_queries(self, tmp_path: Path) -> None:
+        ntfy = _Ntfy()
+        self._run_up(tmp_path, ntfy, None)
+        assert ntfy.calls == []
+        assert wd.WatchdogState.load(tmp_path / "s.json").version_check == {}
+
+    def test_stack_alert_unaffected_by_version_alert(self, tmp_path: Path) -> None:
+        state = tmp_path / "s.json"
+        ntfy = _Ntfy()
+        vc = _versions({"live-tws": "10.45"}, "10.50")
+        for i in range(2):
+            out = _run(
+                _stacks(paper=False), state_file=state, now=_NOW + timedelta(minutes=15 * i),
+                inspect_map={"live-tws": "unhealthy"}, http_map={},
+                ntfy=ntfy, recreate=_Recreate(), version_check=vc,
+            )
+        assert out[0].alerted is True
+        assert [c[2] for c in ntfy.calls] == ["low", "urgent"]
+
+    def test_state_roundtrip_keeps_version_date(self, tmp_path: Path) -> None:
+        f = tmp_path / "s.json"
+        state = wd.WatchdogState()
+        state.version_check["last_check_date"] = "2026-06-28"
+        state.save(f)
+        assert wd.WatchdogState.load(f).version_check == {"last_check_date": "2026-06-28"}
+
+
+class TestVersionMain:
+    """main() mit gefakten Default-Abfragen: Upstream-Fehler -> Exit 0."""
+
+    def _patch(self, monkeypatch: pytest.MonkeyPatch, upstream) -> _Ntfy:
+        monkeypatch.setattr(wd, "_DEFAULT_STACKS", _stacks())
+        monkeypatch.setattr(wd, "_default_docker_inspect", _inspect(_ALL_UP_INSPECT))
+        monkeypatch.setattr(wd, "_default_http_get", _http(_ALL_UP_HTTP))
+        monkeypatch.setattr(wd, "_default_local_version", lambda c: "10.45")
+        monkeypatch.setattr(wd, "_default_upstream_version", upstream)
+        ntfy = _Ntfy()
+        monkeypatch.setattr(wd, "_default_ntfy_send", lambda url: ntfy)
+        monkeypatch.delenv("BG_WATCHDOG_VERSION_CHECK", raising=False)
+        return ntfy
+
+    def _main(self, tmp_path: Path, *extra: str) -> int:
+        return wd.main(
+            ["--ntfy-url", "http://ntfy/x", "--state-file", str(tmp_path / "s.json"), *extra]
+        )
+
+    def test_upstream_raises_exit_zero_no_alert(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def _boom():
+            raise RuntimeError("ghcr down")
+
+        ntfy = self._patch(monkeypatch, _boom)
+        assert self._main(tmp_path) == wd.EXIT_OK
+        assert ntfy.calls == []
+
+    def test_outdated_alerts_but_exit_zero(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        ntfy = self._patch(monkeypatch, lambda: "10.50")
+        assert self._main(tmp_path) == wd.EXIT_OK
+        assert [c[2] for c in ntfy.calls] == ["low"]
+
+    def test_no_version_check_flag(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        ntfy = self._patch(monkeypatch, lambda: "10.50")
+        assert self._main(tmp_path, "--no-version-check") == wd.EXIT_OK
+        assert ntfy.calls == []
+
+    def test_env_disables_version_check(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        ntfy = self._patch(monkeypatch, lambda: "10.50")
+        monkeypatch.setenv("BG_WATCHDOG_VERSION_CHECK", "0")
+        assert self._main(tmp_path) == wd.EXIT_OK
+        assert ntfy.calls == []
+
+
+def _registry_handler(*, index: bool = True, label: str | None = "10.50"):
+    """httpx-MockTransport, der ghcr.io fuer _default_upstream_version spielt."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/token":
+            return httpx.Response(200, json={"token": "anon"})
+        assert request.headers["Authorization"] == "Bearer anon"
+        if path.endswith("/manifests/stable"):
+            if not index:
+                return httpx.Response(200, json={"config": {"digest": "sha256:cfg"}})
+            return httpx.Response(200, json={"manifests": [
+                {"digest": "sha256:att", "platform": {"os": "unknown"}},
+                {"digest": "sha256:img", "platform": {"os": "linux", "architecture": "amd64"}},
+            ]})
+        if path.endswith("/manifests/sha256:img"):
+            return httpx.Response(200, json={"config": {"digest": "sha256:cfg"}})
+        if path.endswith("/blobs/sha256:cfg"):
+            labels = {} if label is None else {wd._VERSION_LABEL: label}
+            return httpx.Response(200, json={"config": {"Labels": labels}})
+        return httpx.Response(404)
+
+    return handler
+
+
+class TestDefaultUpstreamVersion:
+    def _patch_client(self, monkeypatch: pytest.MonkeyPatch, handler) -> None:
+        import httpx
+
+        real_client = httpx.Client
+        monkeypatch.setattr(
+            wd.httpx,
+            "Client",
+            lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+        )
+
+    def test_reads_label_via_index(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._patch_client(monkeypatch, _registry_handler())
+        assert wd._default_upstream_version() == "10.50"
+
+    def test_reads_label_single_manifest(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._patch_client(monkeypatch, _registry_handler(index=False, label="10.54"))
+        assert wd._default_upstream_version() == "10.54"
+
+    def test_missing_label_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._patch_client(monkeypatch, _registry_handler(label=None))
+        assert wd._default_upstream_version() is None
+
+    def test_unreachable_registry_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(wd, "_UPSTREAM_REGISTRY", "http://127.0.0.1:9")
+        assert wd._default_upstream_version() is None
+
+
+class TestComposeImagePin:
+    def test_tws_image_has_fixed_version_default(self) -> None:
+        import re
+
+        text = (_REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+        images = re.findall(r"^\s+image:\s*(\S*ib-gateway\S*)", text, re.MULTILINE)
+        assert images == ["ghcr.io/gnzsnz/ib-gateway:${BG_TWS_IMAGE_TAG:-10.50.1l}"]
+        default = images[0].split(":-", 1)[1].rstrip("}")
+        assert wd.parse_version(default) is not None

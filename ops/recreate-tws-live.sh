@@ -21,6 +21,11 @@
 # Aufruf (nur durch den Listener-Dienst gedacht):
 #   BG_ALLOW_LIVE_RECREATE=yes ./ops/recreate-tws-live.sh
 
+# Kein Pull: das Skript startet das Image neu, das compose.yaml bzw.
+# BG_TWS_IMAGE_TAG nennt und das lokal liegt. Ein Versionswechsel ist ein
+# bewusster Schritt davor (docker compose pull tws), siehe
+# docs/runbooks/tws-recovery.md Abschnitt 7 (Karte BRO-0165).
+
 set -euo pipefail
 
 # 1. Hard-Guard: ohne explizites Opt-in passiert nichts (keine docker-Aktion).

@@ -31,6 +31,16 @@ Zustand (konsekutive Down-Zaehler, letzter Alarm-Zeitpunkt, ob in dieser
 Episode schon recreatet wurde) liegt in einer JSON-State-Datei, damit der
 zustandslose Timer-Lauf Schwellen und Anti-Spam umsetzen kann.
 
+Zusaetzlich (Karte BRO-0165) vergleicht der Watchdog hoechstens einmal pro
+Tag (UTC) die IB-Gateway-Version der laufenden tws-Container (Image-Label
+``org.opencontainers.image.version``) mit dem aktuellen Upstream-``stable``
+bei ghcr.io und meldet einen veralteten Stand per ntfy mit Prioritaet
+``low``. Hintergrund: Am 17.12.2026 kuendigte IBKR 10.45.1f ab, beide tws
+blieben am Versions-Dialog haengen, ohne dass jemand die Version sah. Der
+Check pullt und recreatet NIE (Live kostet 2FA, Versionswechsel ist
+Operator-Entscheidung) und beeinflusst den Exit-Code nicht; schlaegt die
+Upstream-Abfrage fehl, gibt es keinen Alarm.
+
 Exit-Codes (fuer systemd-Sichtbarkeit, analog doc-drift):
 - ``0`` - alle ueberwachten Stacks up (oder Down noch unter Schwelle).
 - ``1`` - mindestens ein Stack dauerhaft down (Alarm ausgeloest).
@@ -41,6 +51,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess  # noqa: S404 - docker/recreate-Aufruf ist beabsichtigt
 import sys
 from dataclasses import dataclass, field
@@ -66,6 +77,21 @@ _DEFAULT_RECREATE_SCRIPT = _REPO_ROOT / "ops" / "recreate-tws.sh"
 _HTTP_TIMEOUT_S = 8.0
 _DOCKER_TIMEOUT_S = 15.0
 _RECREATE_TIMEOUT_S = 180.0
+
+# Upstream-Referenz fuer die Versionspruefung (BRO-0165). Anonymer Pull-
+# Token von ghcr.io, kein Zugangsdatum von uns.
+_UPSTREAM_REGISTRY = "https://ghcr.io"
+_UPSTREAM_REPO = "gnzsnz/ib-gateway"
+_UPSTREAM_TAG = "stable"
+_VERSION_LABEL = "org.opencontainers.image.version"
+_MANIFEST_ACCEPT = ", ".join(
+    (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    )
+)
 
 
 class WatchdogError(RuntimeError):
@@ -130,6 +156,8 @@ class WatchdogState:
     # stack -> {"consecutive_down": int, "last_alert": iso|None,
     #           "recreated_this_episode": bool}
     stacks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Versionspruefung (BRO-0165): {"last_check_date": "YYYY-MM-DD"|None}
+    version_check: dict[str, Any] = field(default_factory=dict)
 
     def for_stack(self, name: str) -> dict[str, Any]:
         return self.stacks.setdefault(
@@ -147,12 +175,20 @@ class WatchdogState:
             # Korrupter State darf den Watchdog nicht lahmlegen - frisch starten.
             return cls()
         stacks = raw.get("stacks") if isinstance(raw, dict) else None
-        return cls(stacks=stacks if isinstance(stacks, dict) else {})
+        version_check = raw.get("version_check") if isinstance(raw, dict) else None
+        return cls(
+            stacks=stacks if isinstance(stacks, dict) else {},
+            version_check=version_check if isinstance(version_check, dict) else {},
+        )
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({"stacks": self.stacks}, indent=2, sort_keys=True),
+            json.dumps(
+                {"stacks": self.stacks, "version_check": self.version_check},
+                indent=2,
+                sort_keys=True,
+            ),
             encoding="utf-8",
         )
 
@@ -162,6 +198,8 @@ DockerInspectFn = Callable[[str], str]
 HttpGetFn = Callable[[str], bool]
 NtfySendFn = Callable[..., bool]  # (title, message, priority, actions=None) -> ok
 RecreateFn = Callable[[str], bool]  # (stack_name) -> ok
+LocalVersionFn = Callable[[str], "str | None"]  # (container) -> Label oder None
+UpstreamVersionFn = Callable[[], "str | None"]  # () -> Label von stable oder None
 
 
 # ---- Signal-Erfassung ---------------------------------------------------
@@ -253,7 +291,7 @@ def _default_ntfy_send(
     ) -> bool:
         headers = {
             "Title": title,
-            "Priority": priority,  # "urgent" | "high" | "default"
+            "Priority": priority,  # "urgent" | "high" | "default" | "low"
             "Tags": "warning,broker-gateway",
         }
         if actions:
@@ -318,6 +356,197 @@ def _recreate_live_action(command_topic_url: str) -> str:
         f"http, Live-tws neu starten, {command_topic_url}, "
         f"method=POST, body=recreate-live, clear=true"
     )
+
+
+# ---- Versionspruefung (BRO-0165) ----------------------------------------
+
+
+def _default_local_version(container: str) -> str | None:
+    """IB-Gateway-Version eines Containers aus dem Image-Label.
+
+    Der Container erbt die Image-Labels in ``.Config.Labels``. None, wenn
+    der Container fehlt oder das Label nicht gesetzt ist.
+    """
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [
+                "docker",
+                "inspect",
+                "-f",
+                f'{{{{index .Config.Labels "{_VERSION_LABEL}"}}}}',
+                container,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_DOCKER_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = proc.stdout.strip()
+    if proc.returncode != 0 or not value or value == "<no value>":
+        return None
+    return value
+
+
+def _default_upstream_version() -> str | None:
+    """Version-Label des Upstream-``stable`` bei ghcr.io.
+
+    Weg: anonymer Pull-Token -> Manifest (bei Multi-Arch-Index das erste
+    linux-Image, die Attestations haben os=unknown) -> Config-Blob ->
+    Label. Jeder Fehler ergibt None, nie eine Exception nach aussen.
+    """
+    try:
+        with httpx.Client(timeout=_HTTP_TIMEOUT_S, follow_redirects=True) as client:
+            token_resp = client.get(
+                f"{_UPSTREAM_REGISTRY}/token",
+                params={
+                    "scope": f"repository:{_UPSTREAM_REPO}:pull",
+                    "service": "ghcr.io",
+                },
+            )
+            token_resp.raise_for_status()
+            headers = {
+                "Authorization": f"Bearer {token_resp.json()['token']}",
+                "Accept": _MANIFEST_ACCEPT,
+            }
+            base = f"{_UPSTREAM_REGISTRY}/v2/{_UPSTREAM_REPO}"
+            manifest_resp = client.get(f"{base}/manifests/{_UPSTREAM_TAG}", headers=headers)
+            manifest_resp.raise_for_status()
+            manifest = manifest_resp.json()
+            if "manifests" in manifest:
+                image_digest = next(
+                    m["digest"]
+                    for m in manifest["manifests"]
+                    if m.get("platform", {}).get("os") == "linux"
+                )
+                manifest_resp = client.get(
+                    f"{base}/manifests/{image_digest}", headers=headers
+                )
+                manifest_resp.raise_for_status()
+                manifest = manifest_resp.json()
+            config_resp = client.get(
+                f"{base}/blobs/{manifest['config']['digest']}", headers=headers
+            )
+            config_resp.raise_for_status()
+            value = config_resp.json()["config"]["Labels"][_VERSION_LABEL]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, StopIteration) as exc:
+        # Kein Token/Header im Text: nur der Fehlertyp.
+        print(
+            f"WARNUNG: Upstream-Versionsabfrage fehlgeschlagen ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
+        return None
+    return str(value).strip() or None
+
+
+def parse_version(value: str | None) -> tuple[tuple[int, str], ...] | None:
+    """Zerlegt '10.50' / '10.45.1f' in vergleichbare Teile.
+
+    Jeder Punkt-Teil ist Zahl plus optionaler Buchstaben-Suffix:
+    '1f' -> (1, 'f'). None, wenn der Wert nicht in dieses Schema passt.
+    """
+    if not value:
+        return None
+    parts: list[tuple[int, str]] = []
+    for chunk in value.strip().split("."):
+        match = re.fullmatch(r"(\d+)([a-z]*)", chunk, re.IGNORECASE)
+        if match is None:
+            return None
+        parts.append((int(match.group(1)), match.group(2).lower()))
+    return tuple(parts)
+
+
+@dataclass(frozen=True)
+class VersionCheck:
+    """Injizierbare Abfragen der Versionspruefung (Tests reichen Fakes rein)."""
+
+    local_version: LocalVersionFn
+    upstream_version: UpstreamVersionFn
+
+
+@dataclass
+class VersionOutcome:
+    """Ergebnis der Versionspruefung eines Laufs."""
+
+    checked: bool = False  # heute schon geprueft -> False
+    upstream: str | None = None
+    outdated: dict[str, str] = field(default_factory=dict)  # stack -> lokal
+    alerted: bool = False
+
+
+def check_image_version(
+    stacks: tuple[StackConfig, ...],
+    state: WatchdogState,
+    *,
+    now: datetime,
+    version_check: VersionCheck,
+    ntfy_send: NtfySendFn,
+) -> VersionOutcome:
+    """Vergleicht hoechstens einmal pro Tag (UTC) lokal gegen Upstream-stable.
+
+    Meldet per ntfy mit Prioritaet ``low``, wenn mindestens ein Stack eine
+    aeltere Version faehrt. Upstream nicht abfragbar oder unlesbar -> kein
+    Alarm. Ein fehlgeschlagener Push laesst den Tag offen, damit der
+    naechste Lauf die Meldung nachholt.
+    """
+    today = now.astimezone(timezone.utc).date().isoformat()
+    vc = state.version_check
+    outcome = VersionOutcome()
+    if vc.get("last_check_date") == today:
+        return outcome
+    outcome.checked = True
+
+    try:
+        upstream = version_check.upstream_version()
+    except Exception as exc:  # noqa: BLE001 - Abfrage darf nie eskalieren
+        print(
+            f"WARNUNG: Upstream-Versionsabfrage fehlgeschlagen ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
+        upstream = None
+    upstream_parsed = parse_version(upstream)
+    if upstream_parsed is None:
+        print(f"[version] Upstream {_UPSTREAM_TAG} nicht ermittelbar - kein Vergleich.")
+        vc["last_check_date"] = today
+        return outcome
+    outcome.upstream = upstream
+
+    local_versions: dict[str, str] = {}
+    for config in stacks:
+        try:
+            local = version_check.local_version(config.tws_container)
+        except Exception:  # noqa: BLE001
+            local = None
+        local_parsed = parse_version(local)
+        if local is None or local_parsed is None:
+            print(f"[version] {config.name}: lokale Version nicht ermittelbar.")
+            continue
+        local_versions[config.name] = local
+        if local_parsed < upstream_parsed:
+            outcome.outdated[config.name] = local
+
+    print(
+        f"[version] Upstream {_UPSTREAM_TAG}={upstream}, lokal "
+        + (", ".join(f"{k}={v}" for k, v in local_versions.items()) or "unbekannt")
+    )
+    if not outcome.outdated:
+        vc["last_check_date"] = today
+        return outcome
+
+    stacks_text = ", ".join(f"{k}={v}" for k, v in outcome.outdated.items())
+    sent = ntfy_send(
+        "broker-gateway: IB-Gateway-Version veraltet",
+        f"tws laeuft auf aelterer IB-Gateway-Version ({stacks_text}), "
+        f"Upstream {_UPSTREAM_TAG}={upstream}. IBKR kuendigt alte Versionen "
+        "ab, danach haengt der Login am Versions-Dialog. Wechsel bewusst "
+        "planen: BG_TWS_IMAGE_TAG anheben, docker compose pull tws, Recreate "
+        "(Runbook tws-recovery.md, Versionswechsel).",
+        "low",
+    )
+    if sent:
+        vc["last_check_date"] = today
+        outcome.alerted = True
+    return outcome
 
 
 # ---- Kern-Logik ---------------------------------------------------------
@@ -449,8 +678,12 @@ def run(
     ntfy_send: NtfySendFn,
     recreate: RecreateFn,
     command_topic_url: str = "",
+    version_check: VersionCheck | None = None,
 ) -> list[StackOutcome]:
-    """Fuehrt einen Watchdog-Lauf ueber alle Stacks aus."""
+    """Fuehrt einen Watchdog-Lauf ueber alle Stacks aus.
+
+    ``version_check`` None schaltet die taegliche Versionspruefung ab.
+    """
     state = WatchdogState.load(state_file)
     outcomes: list[StackOutcome] = []
     for config in stacks:
@@ -478,6 +711,16 @@ def run(
             flags.append("recovered")
         suffix = f" [{','.join(flags)}]" if flags else ""
         print(f"[{config.name}] {status}: {outcome.reason}{suffix}")
+    if version_check is not None:
+        try:
+            check_image_version(
+                stacks, state, now=now, version_check=version_check, ntfy_send=ntfy_send
+            )
+        except Exception as exc:  # noqa: BLE001 - Zusatzcheck, nie eskalieren
+            print(
+                f"WARNUNG: Versionspruefung abgebrochen ({type(exc).__name__}).",
+                file=sys.stderr,
+            )
     state.save(state_file)
     return outcomes
 
@@ -534,6 +777,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "Env: BG_WATCHDOG_COMMAND_TOPIC_URL."
         ),
     )
+    p.add_argument(
+        "--no-version-check",
+        action="store_true",
+        default=os.environ.get("BG_WATCHDOG_VERSION_CHECK", "1").strip() == "0",
+        help=(
+            "Taegliche IB-Gateway-Versionspruefung gegen Upstream-stable "
+            "abschalten. Env: BG_WATCHDOG_VERSION_CHECK=0."
+        ),
+    )
     return p
 
 
@@ -558,6 +810,12 @@ def main(argv: list[str] | None = None) -> int:
         ntfy_send=_default_ntfy_send(args.ntfy_url),
         recreate=_default_recreate(args.recreate_script),
         command_topic_url=args.command_topic_url,
+        version_check=None
+        if args.no_version_check
+        else VersionCheck(
+            local_version=_default_local_version,
+            upstream_version=_default_upstream_version,
+        ),
     )
     any_down = any(
         (not o.up) and o.consecutive_down >= args.down_threshold for o in outcomes
