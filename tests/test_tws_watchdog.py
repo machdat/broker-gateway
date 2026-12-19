@@ -616,6 +616,15 @@ class TestVersionCheck:
         self._run_up(tmp_path, ntfy, _versions({}, "10.50"))
         assert ntfy.calls == []
 
+    def test_unparsable_local_skips_only_that_stack(self, tmp_path: Path) -> None:
+        ntfy = _Ntfy()
+        self._run_up(
+            tmp_path, ntfy, _versions({"live-tws": "garbage", "paper-tws": "10.45"}, "10.50")
+        )
+        (call,) = _version_calls(ntfy)
+        assert "paper=10.45" in call[1]
+        assert "live=" not in call[1]
+
     def test_local_lookup_raises_no_alert(self, tmp_path: Path) -> None:
         ntfy = _Ntfy()
 
@@ -793,6 +802,33 @@ class TestDefaultUpstreamVersion:
     def test_unreachable_registry_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(wd, "_UPSTREAM_REGISTRY", "http://127.0.0.1:9")
         assert wd._default_upstream_version() is None
+
+
+class TestDefaultLocalVersion:
+    def _fake_run(self, monkeypatch: pytest.MonkeyPatch, stdout: str, rc: int = 0) -> list:
+        import subprocess
+
+        seen: list = []
+
+        def _run(cmd, **kw):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr="")
+
+        monkeypatch.setattr(wd.subprocess, "run", _run)
+        return seen
+
+    def test_reads_image_label_of_container(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen = self._fake_run(monkeypatch, "10.45\n")
+        assert wd._default_local_version("broker-gateway-tws") == "10.45"
+        assert seen[0][-1] == "broker-gateway-tws"
+        assert wd._VERSION_LABEL in seen[0][3]
+
+    @pytest.mark.parametrize(("stdout", "rc"), [("<no value>\n", 0), ("", 0), ("10.45", 1)])
+    def test_missing_label_or_container_is_none(
+        self, monkeypatch: pytest.MonkeyPatch, stdout: str, rc: int
+    ) -> None:
+        self._fake_run(monkeypatch, stdout, rc)
+        assert wd._default_local_version("x") is None
 
 
 class TestComposeImagePin:
