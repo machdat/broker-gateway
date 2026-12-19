@@ -123,8 +123,9 @@ cpgateway   : Image broker-cpgateway:1.0.3      kein-extern (nur intern)  5000
   Browser-2FA-Login ausschließlich über SSH-Reverse-Tunnel.
 - Compose-Healthcheck am `cpgateway` akzeptiert HTTP 401 als „lebendig,
   aber unauth" — das ist der Normalzustand vor dem Login.
-- Beim Image-Bump `image:`-Tag in `compose.yaml` mitziehen
-  (Konvention: Image-Tag = Service-Version).
+- Beim Versions-Bump `image:`-Tag des gateway in `compose.yaml`
+  mitziehen (Image-Tag = Version aus `pyproject.toml`);
+  `tests/test_version.py` wird sonst rot (BRO-0168).
 
 Konfiguration des CP-Gateways selbst (listenPort, listenSsl=false) liegt
 in [`ops/cpgateway/conf.yaml`](../ops/cpgateway/conf.yaml). Tarball
