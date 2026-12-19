@@ -14,7 +14,7 @@ und Rollback.
 Hard-Cutover.** Die Sektionen 3 (Compose-Layout) und 8 (2FA-Lifecycle)
 unten beschreiben noch den frueheren cpgateway-Pfad — sie gelten
 weiterhin als Roll-Back-Referenz. Der aktuelle Default-Stack
-(`gnzsnz/ib-gateway:stable` + IBC + `ib_async`) ist im neuen
+(`gnzsnz/ib-gateway` mit fester Version + IBC + `ib_async`) ist im neuen
 [Section 3a unten](#3a-aktueller-tws-stack-v200) zusammengefasst und
 in `compose.yaml` direkt sichtbar.
 
@@ -70,15 +70,17 @@ Default-Stack:
 
 ```
 gateway     : Image broker-gateway:2.0.0     extern 4000 (live) / 4001 (paper)
-tws         : Image gnzsnz/ib-gateway:stable VNC 127.0.0.1:5906/5905 -> 5900
+tws         : Image gnzsnz/ib-gateway:10.50.1l VNC 127.0.0.1:5906/5905 -> 5900
 cpgateway   : Image broker-cpgateway:1.0.3   nur unter Profile cp-legacy
 ```
 
 - `gateway` (FastAPI) `depends_on tws: condition: service_healthy`.
   `BG_BACKEND=tws`, `BG_TWS_HOST=tws`, `BG_TWS_PORT=4004` (paper) bzw.
   `4003` (live).
-- `tws` (gnzsnz/ib-gateway:stable) startet IB Gateway 10.x + IBC + Xvfb
-  headless. IBC fuehrt den Login durch und klickt die Configure-Settings
+- `tws` (gnzsnz/ib-gateway, Tag per `BG_TWS_IMAGE_TAG`, Default in
+  `compose.yaml`; Versionswechsel und Rollback in
+  [`runbooks/tws-recovery.md`](runbooks/tws-recovery.md) Abschnitt 7)
+  startet IB Gateway 10.x + IBC + Xvfb headless. IBC fuehrt den Login durch und klickt die Configure-Settings
   (TWS_ACCEPT_INCOMING=accept, READ_ONLY_API=yes, BYPASS_WARNING=yes).
   socat-Forward von 4001/4002 auf 4003/4004 macht den TWS-Socket fuer
   den gateway-Container erreichbar.
