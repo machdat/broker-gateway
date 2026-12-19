@@ -1292,3 +1292,63 @@ class TestComposeLogStructure:
         r = self._run(tmp_path, template_exists=False)
         assert f"TMPL={tmp_path / 'config.ini.tmpl'}" in r.stdout
         assert "Original-Template" in r.stdout
+
+
+class TestDialogTextEdges:
+    """Grenzen des Strukturblocks (Mutationsproben BRO-0166)."""
+
+    def _stuck(self, *structure: str) -> wd.LogDiagnosis:
+        return wd.diagnose_log(
+            "\n".join(
+                [
+                    _ibc("Click button: Log In"),
+                    _ibc("detected dialog entitled: ** no title **; event=Opened"),
+                    _ibc("Window structure for dialog entitled: ** no title **; event=Opened"),
+                    "",
+                    *structure,
+                ]
+            )
+        )
+
+    def test_last_text_component_before_socat_lines(self) -> None:
+        d = self._stuck(
+            "null(javax.swing.JRootPane){javax.swing.JRootPane}",
+            "|   null(javax.swing.JLabel){JLabel: Version no longer supported}",
+            "",
+            "",
+            *_SOCAT_REFUSED,
+        )
+        assert d.dialog_text == "Version no longer supported"
+
+    def test_duplicate_texts_once(self) -> None:
+        # JOptionPane mit String-Message und das Label, das sie darstellt.
+        d = self._stuck(
+            "null(javax.swing.JOptionPane){JOptionPane: Version no longer supported}",
+            "|   null(javax.swing.JLabel){JLabel: Version no longer supported}",
+        )
+        assert d.dialog_text == "Version no longer supported"
+
+    def test_titled_structure_block_after_untitled_is_ignored(self) -> None:
+        d = self._stuck(
+            "|   null(javax.swing.JLabel){JLabel: Version no longer supported}",
+            _ibc("Window structure for dialog entitled: Other; event=Opened"),
+            "|   null(javax.swing.JLabel){JLabel: Fremdtext}",
+        )
+        assert d.dialog_text == "Version no longer supported"
+
+
+class TestMainDiagnosis:
+    def test_main_uses_docker_logs(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(wd, "_DEFAULT_STACKS", _stacks(paper=False))
+        monkeypatch.setattr(wd, "_default_docker_inspect", _inspect({"live-tws": "unhealthy"}))
+        monkeypatch.setattr(wd, "_default_http_get", _http({}))
+        monkeypatch.setattr(wd, "_default_docker_logs", _logs({"live-tws": _LOG_WAITING_2FA}))
+        ntfy = _Ntfy()
+        monkeypatch.setattr(wd, "_default_ntfy_send", lambda url: ntfy)
+        argv = ["--ntfy-url", "http://ntfy/x", "--state-file", str(tmp_path / "s.json"),
+                "--no-version-check"]
+        assert wd.main(argv) == wd.EXIT_OK
+        assert wd.main(argv) == wd.EXIT_DOWN
+        assert "Befund: wartet auf 2FA" in ntfy.calls[-1][1]
