@@ -1538,3 +1538,23 @@ class TestDownDuration:
     def test_unreadable_down_since_says_unknown(self) -> None:
         assert wd._down_duration({"down_since": "kaputt"}, _NOW) == "unbekannt"
         assert wd._down_duration({}, _NOW) == "unbekannt"
+
+    @pytest.mark.parametrize(
+        ("minutes", "text"),
+        [(0, "0 min"), (119, "119 min"), (120, "2 h"), (179, "2 h"), (26 * 60, "26 h")],
+    )
+    def test_duration_switches_to_hours_at_two_hours(self, minutes: int, text: str) -> None:
+        st = {"down_since": (_NOW - timedelta(minutes=minutes)).isoformat()}
+        assert wd._down_duration(st, _NOW) == text
+
+    def test_first_down_run_restarts_a_stale_episode(self, tmp_path: Path) -> None:
+        # A down_since left over in a hand-edited or old state must not
+        # stretch the next episode.
+        state, ntfy = tmp_path / "s.json", _Ntfy()
+        state.write_text(json.dumps({"stacks": {"live": {
+            "consecutive_down": 0, "last_alert": None, "recreated_this_episode": False,
+            "down_since": (_NOW - timedelta(days=3)).isoformat(),
+        }}}))
+        for i in range(2):
+            self._live_down(state, ntfy, _NOW + timedelta(minutes=15 * i))
+        assert "down seit 15 min (2 Läufe," in ntfy.calls[-1][1]
