@@ -45,7 +45,7 @@ Ein Abnehmer wie algotrade-backtest konnte den Ausfall dort nicht sehen.
 | Login haengt am **Versions-Dialog**, Listener kommt nie hoch | IBKR hat die laufende IB-Gateway-Version abgekuendigt | ❌ auch ein force-recreate startet dieselbe alte Version → **Versionswechsel nach Abschnitt 7** |
 | Login haengt an einem **anderen Dialog** nach dem Login | je nach Dialogtext | ❌ Recreate hilft nicht → **Abschnitt 8** |
 | Montag nach dem Auto-Restart: Dialog **„Gateway“**, kein 2FA-Push, Listener kommt nie hoch | vermutlich die wöchentliche Pflichtanmeldung bei IBKR, für die das autorestart-Token nicht reicht (seit 09.11.2026 jeden Montag, Dialogtext noch unbekannt) | ❌ Warten hilft nicht, es kommt kein Push → **Recreate mit 2FA** (Abschnitt 4, Button im Alarm), Hintergrund Abschnitt 5 |
-| Listener **offen**, IBKR verlangt „Re-login is required“, 2FA-Push alle rund 10 min | Ursache offen, beobachtet rund 9 min nach einer vollen Anmeldung (08.12. und 16.12.2026) | ❌ Push am Handy bestätigen. `/v1/health` und Watchdog sehen diesen Zustand bisher **nicht** (Folgekarte zu 1100/1102) |
+| Listener **offen**, IBKR verlangt „Re-login is required“, 2FA-Push alle rund 10 min | Ursache offen, beobachtet rund 9 min nach einer vollen Anmeldung (08.12. und 16.12.2026) | ❌ Push am Handy bestätigen. `/v1/health` und Watchdog sehen diesen Zustand bisher **nicht** (Folgekarte `BRO-0170`) |
 
 Der zweite Fall ist der Vorfall vom 22.–28.06.2026: ~6 Tage Live unbemerkt
 down, weil der Listener-Prozess gestorben war und es weder Auto-Recreate
@@ -384,7 +384,7 @@ Nebenbefunde ohne Bezug zum Session-Verlust:
   Namen `cma-pi-1` von 17.12. 09:01 bis 18.12. 10:41 nicht auflösen
   (Namensauflösung auf cma-pi-2, kein Gateway-Problem).
 - **Error 162 (Pacing) am 16.12.:** trat bei laufender Session auf und
-  hängt nicht mit dem Session-Verlust zusammen. Eigene Karte.
+  hängt nicht mit dem Session-Verlust zusammen. Ob es echtes Pacing war, ist offen, weil das Gateway jeden 162 außer „no data“ als Pacing meldet und den Originaltext nur ins flüchtige Container-Log schreibt (`BRO-0171`).
 
 Verwandt: [`03-deployment.md`](../03-deployment.md) (Deploy/Restart),
 Memory `project_live_recovery_workflow`.
