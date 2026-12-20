@@ -19,6 +19,8 @@ from prometheus_client import (
 from prometheus_client.core import GaugeMetricFamily
 from prometheus_client.registry import Collector
 
+from broker_gateway.auth_status import AuthStatus
+
 
 _DEFAULT_LATENCY_BUCKETS = (
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
@@ -90,6 +92,26 @@ class _LiveCollector(Collector):
         )
         session_age.add_metric([], snap.session_age_s if snap.session_age_s is not None else -1.0)
         yield session_age
+
+        # BRO-0169: session state without a token. connected follows
+        # /v1/health and /v1/status (auth_status == ok); auth_status is a
+        # state set with exactly one series at 1.
+        current = AuthStatus(snap.auth_status)
+        connected = GaugeMetricFamily(
+            "broker_gateway_connected",
+            "1, wenn die IBKR-Session nutzbar ist (auth_status=ok), sonst 0.",
+        )
+        connected.add_metric([], 1.0 if current is AuthStatus.OK else 0.0)
+        yield connected
+
+        auth_status = GaugeMetricFamily(
+            "broker_gateway_auth_status",
+            "Aktueller auth_status des Lifecycles (genau ein Wert ist 1).",
+            labels=("status",),
+        )
+        for value in AuthStatus:
+            auth_status.add_metric([value.value], 1.0 if value is current else 0.0)
+        yield auth_status
 
         sub_count = GaugeMetricFamily(
             "broker_gateway_subscription_count",

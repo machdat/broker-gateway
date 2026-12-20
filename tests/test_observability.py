@@ -213,7 +213,8 @@ async def test_body_logging_includes_response_body_for_json_path(
     assert payload["response_headers"] is not None
     assert payload["request_body"] is None
     assert payload["response_streaming"] is False
-    assert payload["response_body"] == {"status": "ok", "version": response.json()["version"]}
+    assert payload["response_body"] == response.json()
+    assert payload["response_body"]["status"] == "ok"
 
 
 async def test_body_logging_includes_request_body_for_post(
@@ -402,3 +403,50 @@ async def test_sse_response_marked_as_streaming(
     assert payload["response_streaming"] is True
     assert payload["response_body"] is None
     assert "text/event-stream" in payload["response_headers"]["content-type"]
+
+
+# ---- Session state as metrics (BRO-0169) ----
+
+
+def _render_with_status(status) -> str:
+    from types import SimpleNamespace
+
+    from broker_gateway.metrics import make_live_collector
+
+    metrics = BrokerGatewayMetrics()
+    metrics.attach_live_collector(
+        make_live_collector(
+            lifecycle_snapshot=lambda: SimpleNamespace(auth_status=status, session_age_s=None),
+            subscription_count=lambda: 0,
+            throttle_metrics=lambda: {},
+        )
+    )
+    return metrics.render().decode("utf-8")
+
+
+def _sample(body: str, prefix: str) -> float:
+    lines = [ln for ln in body.splitlines() if ln.startswith(prefix + " ")]
+    assert len(lines) == 1, body
+    return float(lines[0].rsplit(" ", 1)[-1])
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("ok", 1.0), ("tws_down", 0.0), ("session_lost", 0.0), ("reauth_pending", 0.0)],
+)
+def test_connected_gauge_follows_auth_status(status: str, expected: float) -> None:
+    from broker_gateway.auth_status import AuthStatus
+
+    body = _render_with_status(AuthStatus(status))
+
+    assert _sample(body, "broker_gateway_connected") == expected
+
+
+def test_auth_status_gauge_is_a_state_set() -> None:
+    from broker_gateway.auth_status import AuthStatus
+
+    body = _render_with_status(AuthStatus.TWS_DOWN)
+
+    for value in AuthStatus:
+        expected = 1.0 if value is AuthStatus.TWS_DOWN else 0.0
+        assert _sample(body, f'broker_gateway_auth_status{{status="{value.value}"}}') == expected

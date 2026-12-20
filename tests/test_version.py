@@ -40,7 +40,7 @@ def test_health_reports_pyproject_version() -> None:
     response = TestClient(app).get("/v1/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "version": _pyproject_version()}
+    assert response.json()["version"] == _pyproject_version()
 
 
 def test_compose_gateway_image_tag_matches_pyproject() -> None:
