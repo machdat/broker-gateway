@@ -281,7 +281,7 @@ def _default_docker_logs(container: str) -> str:
     return proc.stdout
 
 
-# ---- Log-Auswertung (BRO-0166) ------------------------------------------
+# ---- Log diagnosis (BRO-0166, BRO-0169) ---------------------------------
 
 DIAG_WAITING_2FA = "waiting_2fa"
 DIAG_STUCK_DIALOG = "stuck_dialog"
@@ -299,11 +299,11 @@ _DIALOG_EVENT_RE = re.compile(r"IBC: detected dialog entitled: (.*?); event=(\w[
 _STRUCTURE_START_RE = re.compile(
     r"IBC: Window structure for dialog entitled: (.*?); event="
 )
-# Komponente der IBC-Strukturausgabe, z.B.
+# One component of the IBC structure dump, e.g.
 # "|   null(javax.swing.JLabel){JLabel: <html>The version ...</html>}".
-# Der Text kann ueber mehrere Zeilen laufen (JTextPane liefert HTML), daher
-# endet er erst vor der naechsten Komponente oder am Blockende. Nur Text-
-# Komponenten; JTextField/JPasswordField bewusst nicht (Eingaben).
+# The text may span several lines (JTextPane yields HTML), so it ends only
+# before the next component or at the end of the block. Text components
+# only; JTextField/JPasswordField deliberately not (user input).
 _COMPONENT_START = r"^[|\s]*\S*\([\w.$]+\)\{"
 _STRUCTURE_TEXT_RE = re.compile(
     _COMPONENT_START
@@ -312,13 +312,13 @@ _STRUCTURE_TEXT_RE = re.compile(
     re.MULTILINE | re.DOTALL,
 )
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-# Kontonummern (U1234567, DU1234567, F.../DF...) nie in den ntfy-Text.
+# Account numbers (U1234567, DU1234567, F.../DF...) never reach the ntfy text.
 _ACCOUNT_RE = re.compile(r"\b(?:DU|DF|U|F)\d{5,}\b")
 
 
 @dataclass(frozen=True)
 class LogDiagnosis:
-    """Einordnung des tws-Zustands aus dem IBC-Log."""
+    """Classification of the tws state from the IBC log."""
 
     kind: str  # DIAG_WAITING_2FA | DIAG_STUCK_DIALOG | DIAG_UNKNOWN
     dialog_text: str | None = None
@@ -328,7 +328,7 @@ class LogDiagnosis:
     after_restart: bool = False
 
     def label(self) -> str | None:
-        """Text fuer den ntfy-Alarm; None bei unbekannt (Alarm wie bisher)."""
+        """Text for the ntfy alarm; None if unknown (alarm as before)."""
         if self.kind == DIAG_WAITING_2FA:
             return "wartet auf 2FA (Dialog Second Factor Authentication offen)"
         if self.kind == DIAG_STUCK_DIALOG:
@@ -350,7 +350,7 @@ def _clean_dialog_text(raw: str) -> str:
 
 
 def _dialog_text(lines: list[str], title: str = _NO_TITLE) -> str | None:
-    """Text des zuletzt geloggten Dialogs mit diesem Titel, sonst None."""
+    """Text of the last logged dialog with this title, else None."""
     start = None
     for i, line in enumerate(lines):
         m = _STRUCTURE_START_RE.search(line)
@@ -361,16 +361,16 @@ def _dialog_text(lines: list[str], title: str = _NO_TITLE) -> str | None:
     block: list[str] = []
     for line in lines[start + 1 : start + 1 + _STRUCTURE_MAX_LINES]:
         if "IBC: " in line:
-            break  # naechste IBC-Meldung beendet den Strukturblock
+            break  # the next IBC message ends the structure block
         block.append(line)
-    # Der Block endet mit der letzten Komponente ("...}"); was danach kommt
-    # (Leerzeilen, socat-Fehler), gehoert nicht mehr dazu.
+    # The block ends with the last component ("...}"); whatever follows
+    # (blank lines, socat errors) is not part of it.
     while block and not block[-1].rstrip().endswith("}"):
         block.pop()
     texts: list[str] = []
     for m in _STRUCTURE_TEXT_RE.finditer("\n".join(block).strip("\n")):
         raw = m.group(1).strip()
-        # JOptionPane mit Komponente als Message liefert nur deren toString.
+        # A JOptionPane with a component as message only yields its toString.
         if not raw or re.match(r"^[\w.$]+\[", raw):
             continue
         cleaned = _clean_dialog_text(raw)
@@ -382,18 +382,17 @@ def _dialog_text(lines: list[str], title: str = _NO_TITLE) -> str | None:
 
 
 def diagnose_log(log_text: str) -> LogDiagnosis:
-    """Ordnet den Zustand nach dem Start des juengsten Logins ein.
+    """Classify the state after the start of the most recent login.
 
-    Start ist der letzte Login-Klick oder, wenn danach ein neues
-    Login-Fenster aufging, dieses Fenster (Auto-Restart mit Token ohne
-    Klick, BRO-0169).
+    The start is the last login click or, if a new login window opened
+    after it, that window (auto restart with token and no click, BRO-0169).
 
-    - Dialog "Second Factor Authentication" offen -> wartet auf 2FA.
-    - titelloser Dialog offen und kein "Configuration tasks completed"
-      -> haengt an Dialog (Text aus der IBC-Strukturausgabe).
-    - nach einem Neustart ohne Klick auch ein betitelter Dialog, der offen
-      blieb, ohne "Configuration tasks completed" -> haengt an Dialog.
-    - sonst unbekannt.
+    - dialog "Second Factor Authentication" open -> waiting for 2FA.
+    - untitled dialog open and no "Configuration tasks completed"
+      -> stuck at a dialog (text from the IBC structure dump).
+    - after a restart without a click, a titled dialog that stayed open
+      without "Configuration tasks completed" -> stuck at that dialog.
+    - otherwise unknown.
     """
     lines = log_text.splitlines()
     login_idx = None
@@ -783,12 +782,13 @@ def _should_alert(
 
 
 def _down_duration(st: dict[str, Any], now: datetime) -> str:
-    """Ausfalldauer der Episode fuer den Alarmtext, etwa "26 h" oder "45 min"."""
+    """Duration of the down episode for the alarm text, e.g. "26 h" or "45 min"."""
     try:
         since = datetime.fromisoformat(st["down_since"])
+        elapsed = now - since  # naive vs. aware raises TypeError
     except (KeyError, TypeError, ValueError):
         return "unbekannt"
-    minutes = max(0, int((now - since).total_seconds() // 60))
+    minutes = max(0, int(elapsed.total_seconds() // 60))
     if minutes < 120:
         return f"{minutes} min"
     return f"{minutes // 60} h"
@@ -807,7 +807,7 @@ def process_stack(
     recreate: RecreateFn,
     command_topic_url: str = "",
 ) -> StackOutcome:
-    """Aktualisiert State und loest Alarm/Recreate fuer einen Stack aus."""
+    """Update the state and trigger alarm/recreate for one stack."""
     st = state.for_stack(config.name)
 
     if check.up:
@@ -819,9 +819,9 @@ def process_stack(
                 f"Der {config.name}-tws-Stack ist wieder healthy.",
                 "default",
             )
-            # Push fehlgeschlagen -> State NICHT zuruecksetzen, damit der
-            # naechste Lauf den Recovery-Push erneut versucht (analog zum
-            # Down-Alarm, der last_alert nur bei Erfolg setzt).
+            # Push failed -> do NOT reset the state, so the next run tries
+            # the recovery push again (like the down alarm, which sets
+            # last_alert only on success).
             reset = sent
         if reset:
             st["consecutive_down"] = 0
@@ -836,7 +836,7 @@ def process_stack(
             recovered=recovered, reason=check.reason,
         )
 
-    # --- Stack ist down ---
+    # --- stack is down ---
     st["consecutive_down"] = int(st.get("consecutive_down", 0)) + 1
     consecutive = st["consecutive_down"]
     # BRO-0169: the alarm states the duration, so a 26 h outage does not
@@ -850,13 +850,13 @@ def process_stack(
     )
 
     if consecutive < down_threshold:
-        # Noch unter Schwelle - nur zaehlen, kein Alarm (Schutz gegen Blips).
+        # Still below the threshold - count only, no alarm (guard against blips).
         return outcome
 
     finding = check.diagnosis.kind if check.diagnosis else DIAG_UNKNOWN
     label = check.diagnosis.label() if check.diagnosis else None
 
-    # Schwelle erreicht: Paper heilen (einmal pro Episode), dann/sonst alarmieren.
+    # Threshold reached: heal paper (once per episode), then/otherwise alarm.
     if config.is_paper and auto_recreate_paper and not st.get(
         "recreated_this_episode"
     ):
@@ -865,9 +865,9 @@ def process_stack(
             st["pre_recreate_finding"] = finding
             outcome.recreated = True
 
-    # Haengt der neu erstellte Container am selben Befund wie vor dem
-    # Recreate, hilft ein Recreate nicht (BRO-0166). Das meldet ein
-    # einmaliger Alarm pro Episode, auch innerhalb des Re-Alert-Fensters.
+    # If the recreated container shows the same finding as before the
+    # recreate, a recreate does not help (BRO-0166). One alarm per episode
+    # says so, even inside the re-alert window.
     recreate_futile = (
         not outcome.recreated
         and bool(st.get("recreated_this_episode"))
@@ -889,16 +889,16 @@ def process_stack(
                 "(Runbook tws-recovery.md, Gateway hängt an einem Dialog)."
             )
         elif st.get("recreated_this_episode"):
-            # Recreate lief in dieser Episode schon (Latch), half aber nicht
-            # - NICHT als 'fehlgeschlagen' melden, sonst sucht der Operator
-            # am falschen Ort (Ursache liegt tiefer, z.B. haengender Login).
+            # A recreate already ran in this episode (latch) but did not
+            # help - do NOT report it as 'failed', or the operator looks in
+            # the wrong place (the cause lies deeper, e.g. a stuck login).
             action = "Auto-Recreate lief bereits, tws bleibt down - bitte manuell prüfen."
         else:
             action = "Auto-Recreate nicht möglich/fehlgeschlagen - bitte prüfen."
-        # Nur der Live-DOWN-Alarm (manueller Recovery) traegt den Ein-Tipp-
-        # Button, der 'recreate-live' ins Command-Topic postet - und nur, wenn
-        # ein Command-Topic konfiguriert ist. Paper-/Recovery-Pushes bleiben
-        # buttonlos (Paper heilt automatisch, Recovery braucht keine Aktion).
+        # Only the live DOWN alarm (manual recovery) carries the one-tap
+        # button that posts 'recreate-live' to the command topic - and only
+        # if a command topic is configured. Paper and recovery pushes stay
+        # without a button (paper heals itself, recovery needs no action).
         actions = (
             _recreate_live_action(command_topic_url)
             if command_topic_url and not config.is_paper

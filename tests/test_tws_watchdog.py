@@ -1356,7 +1356,7 @@ class TestMainDiagnosis:
         assert "Befund: wartet auf 2FA" in ntfy.calls[-1][1]
 
 
-# ---- Auto-Restart-Pfad und Ausfalldauer (BRO-0169) ----------------------
+# ---- Auto-restart path and down duration (BRO-0169) ---------------------
 
 # Last full login of the previous days: click, 2FA, config completed.
 _LOG_EARLIER_FULL_LOGIN = [
@@ -1558,3 +1558,7 @@ class TestDownDuration:
         for i in range(2):
             self._live_down(state, ntfy, _NOW + timedelta(minutes=15 * i))
         assert "down seit 15 min (2 Läufe," in ntfy.calls[-1][1]
+
+    def test_naive_down_since_says_unknown_instead_of_raising(self) -> None:
+        naive = _NOW.replace(tzinfo=None).isoformat()
+        assert wd._down_duration({"down_since": naive}, _NOW) == "unbekannt"

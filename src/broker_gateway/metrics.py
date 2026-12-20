@@ -1,10 +1,9 @@
-"""Prometheus-Metrics-Registry.
+"""Prometheus metrics registry.
 
-Single Source of Truth fuer alle Metriken. Module duerfen ausschliesslich
-ueber dieses Modul Metriken registrieren oder updaten - keine ad-hoc-
-Counter im Endpunkt-Code. Custom-Collector liest Live-Werte aus den
-Singletons (AuthLifecycle, SubscriptionManager, ThrottleManager) bei
-jedem Scrape.
+Single source of truth for all metrics. Modules register or update metrics
+only through this module - no ad-hoc counters in endpoint code. A custom
+collector reads live values from the singletons (AuthLifecycle,
+SubscriptionManager, ThrottleManager) on every scrape.
 """
 from __future__ import annotations
 
@@ -28,10 +27,10 @@ _DEFAULT_LATENCY_BUCKETS = (
 
 
 class BrokerGatewayMetrics:
-    """Container fuer alle Service-Metriken.
+    """Container for all service metrics.
 
-    Eine Instanz pro App-Lifespan. Tests koennen eine eigene Registry
-    instanzieren, um die Standard-Registry nicht zu verschmutzen.
+    One instance per app lifespan. Tests can create their own registry so
+    the default registry stays clean.
     """
 
     def __init__(self) -> None:
@@ -57,7 +56,7 @@ class BrokerGatewayMetrics:
             registry=self.registry,
         )
 
-        # Gauges via Custom-Collector (Live-Werte beim Scrape).
+        # Gauges via custom collector (live values at scrape time).
         self._collector: _LiveCollector | None = None
 
     def attach_live_collector(self, collector: "_LiveCollector") -> None:
@@ -71,7 +70,7 @@ class BrokerGatewayMetrics:
 
 
 class _LiveCollector(Collector):
-    """Liest beim Scrape Live-Werte aus den Singletons."""
+    """Read live values from the singletons at scrape time."""
 
     def __init__(
         self,
