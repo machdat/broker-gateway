@@ -290,6 +290,10 @@ DIAG_UNKNOWN = "unknown"
 _NO_TITLE = "** no title **"  # IBC SwingUtils.NO_TITLE
 _2FA_TITLE = "Second Factor Authentication"
 _LOGIN_CLICK_RE = re.compile(r"Click button: (?:Paper )?Log In\b")
+# Login window of a fresh Gateway start. On the auto-restart path with a
+# token IBC never clicks "Log In", so this line is the only start marker
+# of the current login (BRO-0169: 14.12. and 17.12.2026 were missed).
+_LOGIN_WINDOW = "Login dialog WINDOW_OPENED"
 _CONFIG_DONE = "Configuration tasks completed"
 _DIALOG_EVENT_RE = re.compile(r"IBC: detected dialog entitled: (.*?); event=(\w[\w ]*)")
 _STRUCTURE_START_RE = re.compile(
@@ -318,15 +322,21 @@ class LogDiagnosis:
 
     kind: str  # DIAG_WAITING_2FA | DIAG_STUCK_DIALOG | DIAG_UNKNOWN
     dialog_text: str | None = None
+    # BRO-0169: title of a titled dialog (None for untitled ones) and
+    # whether the segment starts at a Gateway restart without a login click.
+    dialog_title: str | None = None
+    after_restart: bool = False
 
     def label(self) -> str | None:
         """Text fuer den ntfy-Alarm; None bei unbekannt (Alarm wie bisher)."""
         if self.kind == DIAG_WAITING_2FA:
             return "wartet auf 2FA (Dialog Second Factor Authentication offen)"
         if self.kind == DIAG_STUCK_DIALOG:
+            where = "nach Neustart an Dialog" if self.after_restart else "an Dialog nach Login"
+            title = f" „{self.dialog_title}“" if self.dialog_title else ""
             if self.dialog_text:
-                return f'hängt an Dialog nach Login: "{self.dialog_text}"'
-            return "hängt an Dialog nach Login (Dialogtext nicht im Log)"
+                return f'hängt {where}{title}: "{self.dialog_text}"'
+            return f"hängt {where}{title} (Dialogtext nicht im Log)"
         return None
 
 
@@ -339,12 +349,12 @@ def _clean_dialog_text(raw: str) -> str:
     return text
 
 
-def _dialog_text(lines: list[str]) -> str | None:
-    """Text des zuletzt geloggten titellosen Dialogs, sonst None."""
+def _dialog_text(lines: list[str], title: str = _NO_TITLE) -> str | None:
+    """Text des zuletzt geloggten Dialogs mit diesem Titel, sonst None."""
     start = None
     for i, line in enumerate(lines):
         m = _STRUCTURE_START_RE.search(line)
-        if m and m.group(1) == _NO_TITLE:
+        if m and m.group(1) == title:
             start = i
     if start is None:
         return None
@@ -372,18 +382,27 @@ def _dialog_text(lines: list[str]) -> str | None:
 
 
 def diagnose_log(log_text: str) -> LogDiagnosis:
-    """Ordnet den Zustand nach dem letzten Login-Klick ein.
+    """Ordnet den Zustand nach dem Start des juengsten Logins ein.
+
+    Start ist der letzte Login-Klick oder, wenn danach ein neues
+    Login-Fenster aufging, dieses Fenster (Auto-Restart mit Token ohne
+    Klick, BRO-0169).
 
     - Dialog "Second Factor Authentication" offen -> wartet auf 2FA.
     - titelloser Dialog offen und kein "Configuration tasks completed"
-      -> haengt an Dialog nach Login (Text aus der IBC-Strukturausgabe).
+      -> haengt an Dialog (Text aus der IBC-Strukturausgabe).
+    - nach einem Neustart ohne Klick auch ein betitelter Dialog, der offen
+      blieb, ohne "Configuration tasks completed" -> haengt an Dialog.
     - sonst unbekannt.
     """
     lines = log_text.splitlines()
     login_idx = None
+    after_restart = False
     for i, line in enumerate(lines):
         if _LOGIN_CLICK_RE.search(line):
-            login_idx = i
+            login_idx, after_restart = i, False
+        elif _LOGIN_WINDOW in line:
+            login_idx, after_restart = i, True
     if login_idx is None:
         return LogDiagnosis(DIAG_UNKNOWN)
     segment = lines[login_idx + 1 :]
@@ -398,14 +417,28 @@ def diagnose_log(log_text: str) -> LogDiagnosis:
             continue
         title, event = m.group(1), m.group(2).strip()
         if event == "Opened":
+            open_dialogs.pop(title, None)  # keep the order of the last opening
             open_dialogs[title] = True
         elif event == "Closed":
             open_dialogs[title] = False
 
     if open_dialogs.get(_2FA_TITLE):
         return LogDiagnosis(DIAG_WAITING_2FA)
-    if open_dialogs.get(_NO_TITLE) and not config_done:
-        return LogDiagnosis(DIAG_STUCK_DIALOG, _dialog_text(segment))
+    if config_done:
+        return LogDiagnosis(DIAG_UNKNOWN)
+    if open_dialogs.get(_NO_TITLE):
+        return LogDiagnosis(
+            DIAG_STUCK_DIALOG, _dialog_text(segment), after_restart=after_restart
+        )
+    still_open = [title for title, is_open in open_dialogs.items() if is_open]
+    if after_restart and still_open:
+        title = still_open[-1]
+        return LogDiagnosis(
+            DIAG_STUCK_DIALOG,
+            _dialog_text(segment, title),
+            dialog_title=_clean_dialog_text(title),
+            after_restart=True,
+        )
     return LogDiagnosis(DIAG_UNKNOWN)
 
 
@@ -749,6 +782,18 @@ def _should_alert(
     return elapsed_h >= realert_hours
 
 
+def _down_duration(st: dict[str, Any], now: datetime) -> str:
+    """Ausfalldauer der Episode fuer den Alarmtext, etwa "26 h" oder "45 min"."""
+    try:
+        since = datetime.fromisoformat(st["down_since"])
+    except (KeyError, TypeError, ValueError):
+        return "unbekannt"
+    minutes = max(0, int((now - since).total_seconds() // 60))
+    if minutes < 120:
+        return f"{minutes} min"
+    return f"{minutes // 60} h"
+
+
 def process_stack(
     config: StackConfig,
     check: StackCheck,
@@ -782,6 +827,7 @@ def process_stack(
             st["consecutive_down"] = 0
             st["last_alert"] = None
             st["recreated_this_episode"] = False
+            st.pop("down_since", None)
             st.pop("pre_recreate_finding", None)
             st.pop("futile_recreate_alerted", None)
         return StackOutcome(
@@ -793,6 +839,12 @@ def process_stack(
     # --- Stack ist down ---
     st["consecutive_down"] = int(st.get("consecutive_down", 0)) + 1
     consecutive = st["consecutive_down"]
+    # BRO-0169: the alarm states the duration, so a 26 h outage does not
+    # read like the routine one of the same morning. State files from
+    # before this change have no down_since; the episode then counts from
+    # this run.
+    if consecutive == 1 or not st.get("down_since"):
+        st["down_since"] = now.isoformat()
     outcome = StackOutcome(
         stack=config.name, up=False, consecutive_down=consecutive, reason=check.reason,
     )
@@ -829,7 +881,7 @@ def process_stack(
         if outcome.recreated:
             action = "Paper-tws wurde automatisch force-recreatet."
         elif not config.is_paper:
-            action = "Manueller Recovery noetig (2FA am Handy) - siehe Runbook."
+            action = "Manueller Recovery nötig (2FA am Handy) - siehe Runbook."
         elif recreate_futile:
             action = (
                 "Auto-Recreate lief bereits, der neue Container zeigt denselben "
@@ -840,9 +892,9 @@ def process_stack(
             # Recreate lief in dieser Episode schon (Latch), half aber nicht
             # - NICHT als 'fehlgeschlagen' melden, sonst sucht der Operator
             # am falschen Ort (Ursache liegt tiefer, z.B. haengender Login).
-            action = "Auto-Recreate lief bereits, tws bleibt down - bitte manuell pruefen."
+            action = "Auto-Recreate lief bereits, tws bleibt down - bitte manuell prüfen."
         else:
-            action = "Auto-Recreate nicht moeglich/fehlgeschlagen - bitte pruefen."
+            action = "Auto-Recreate nicht möglich/fehlgeschlagen - bitte prüfen."
         # Nur der Live-DOWN-Alarm (manueller Recovery) traegt den Ein-Tipp-
         # Button, der 'recreate-live' ins Command-Topic postet - und nur, wenn
         # ein Command-Topic konfiguriert ist. Paper-/Recovery-Pushes bleiben
@@ -855,8 +907,8 @@ def process_stack(
         finding_text = f" Befund: {label}." if label else ""
         sent = ntfy_send(
             f"broker-gateway {config.name}: tws DOWN",
-            f"{config.name}-tws down seit {consecutive} Laeufen "
-            f"({check.reason}).{finding_text} {action}",
+            f"{config.name}-tws down seit {_down_duration(st, now)} "
+            f"({consecutive} Läufe, {check.reason}).{finding_text} {action}",
             prio,
             actions,
         )

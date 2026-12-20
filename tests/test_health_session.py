@@ -104,3 +104,14 @@ async def test_health_rejects_unknown_auth_status_without_500() -> None:
     assert response.status_code == 200
     assert response.json()["status"] == "degraded"
     assert response.json()["auth_status"] is None
+
+
+async def test_health_without_lifecycle_logs_no_snapshot_warning(caplog) -> None:
+    # No lifecycle is the normal state of an app without lifespan, not a
+    # failure: it must not show up as a failed snapshot in the log.
+    caplog.set_level("WARNING", logger="broker_gateway.api.v1.health")
+
+    body = (await _get_health(_app(None))).json()
+
+    assert body["connected"] is None
+    assert not [r for r in caplog.records if "snapshot failed" in r.getMessage()]

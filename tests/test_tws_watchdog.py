@@ -6,6 +6,7 @@ ohne Docker/Netzwerk. State liegt in einer tmp-JSON-Datei.
 """
 from __future__ import annotations
 
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1106,8 +1107,9 @@ class TestProcessStackDiagnosis:
             tmp_path / "a", _stacks(paper=False), {"live-tws": _LOG_INCONSPICUOUS}
         )
         before = _Ntfy()
-        for _ in range(2):
+        for i in range(2):
             _run(_stacks(paper=False), state_file=tmp_path / "b.json",
+                 now=_NOW + timedelta(minutes=15 * i),
                  inspect_map={"live-tws": "unhealthy"},
                  http_map={"http://live/v1/health": False},
                  ntfy=before, recreate=_Recreate())
@@ -1352,3 +1354,187 @@ class TestMainDiagnosis:
         assert wd.main(argv) == wd.EXIT_OK
         assert wd.main(argv) == wd.EXIT_DOWN
         assert "Befund: wartet auf 2FA" in ntfy.calls[-1][1]
+
+
+# ---- Auto-Restart-Pfad und Ausfalldauer (BRO-0169) ----------------------
+
+# Last full login of the previous days: click, 2FA, config completed.
+_LOG_EARLIER_FULL_LOGIN = [
+    _ibc("Login dialog WINDOW_OPENED: LoginState is LOGGED_OUT"),
+    _ibc("Click button: Log In"),
+    _ibc("detected dialog entitled: Second Factor Authentication; event=Opened"),
+    _ibc("detected dialog entitled: Second Factor Authentication; event=Closed"),
+    _ibc("Login has completed"),
+    _ibc("detected dialog entitled: [Konto] Trader Workstation Configuration; event=Opened"),
+    _ibc("Configuration tasks completed"),
+    _ibc("detected dialog entitled: [Konto] Trader Workstation Configuration; event=Closed"),
+    _ibc("detected dialog entitled: Restart in progress; event=Opened"),
+    "IBC returned exit status 0",
+    "autorestart file found at /home/ibgateway/Jts/x/autorestart: authentication will not be required",
+    _ibc("Starting Gateway"),
+    _ibc("detected frame entitled: IBKR Gateway; event=Opened"),
+    _ibc("Login dialog WINDOW_OPENED: LoginState is LOGGED_OUT"),
+]
+
+# 17.12.2026: auto restart with token, then the untitled version dialog.
+_LOG_RESTART_UNTITLED = "\n".join(
+    [
+        *_LOG_EARLIER_FULL_LOGIN,
+        _ibc("detected dialog entitled: ** no title **; event=Opened"),
+        *_SOCAT_REFUSED,
+    ]
+)
+
+# 14.12.2026 (Monday): auto restart with token, a dialog titled "Gateway"
+# stays open, no login attempt.
+_LOG_RESTART_TITLED = "\n".join(
+    [
+        *_LOG_EARLIER_FULL_LOGIN,
+        _ibc("detected frame entitled: ; event=Opened"),
+        _ibc("detected dialog entitled: Gateway; event=Opened"),
+        _ibc("GATEWAY"),
+        "",
+        _ibc("detected dialog entitled: Gateway; event=Activated"),
+        *_SOCAT_REFUSED,
+    ]
+)
+
+# 20.12.2026: auto restart with token that went through.
+_LOG_RESTART_OK = "\n".join(
+    [
+        *_LOG_EARLIER_FULL_LOGIN,
+        _ibc("Login has completed"),
+        _ibc("detected dialog entitled: IBKR Gateway; event=Opened"),
+        _ibc("detected dialog entitled: [Konto] Trader Workstation Configuration; event=Opened"),
+        _ibc("Configuration tasks completed"),
+        *_SOCAT_REFUSED,
+    ]
+)
+
+
+class TestDiagnoseLogAfterRestart:
+    def test_untitled_dialog_after_restart_is_stuck(self) -> None:
+        d = wd.diagnose_log(_LOG_RESTART_UNTITLED)
+        assert d.kind == wd.DIAG_STUCK_DIALOG
+        assert d.after_restart is True
+        assert d.dialog_title is None
+        assert d.label() == "hängt nach Neustart an Dialog (Dialogtext nicht im Log)"
+
+    def test_titled_dialog_after_restart_is_stuck_with_title(self) -> None:
+        d = wd.diagnose_log(_LOG_RESTART_TITLED)
+        assert d.kind == wd.DIAG_STUCK_DIALOG
+        assert d.dialog_title == "Gateway"
+        assert d.label() == "hängt nach Neustart an Dialog „Gateway“ (Dialogtext nicht im Log)"
+
+    def test_restart_that_completed_is_unknown(self) -> None:
+        d = wd.diagnose_log(_LOG_RESTART_OK)
+        assert d.kind == wd.DIAG_UNKNOWN
+        assert d.label() is None
+
+    def test_titled_dialog_text_from_structure(self) -> None:
+        log = "\n".join(
+            [
+                *_LOG_EARLIER_FULL_LOGIN,
+                _ibc("detected dialog entitled: Gateway; event=Opened"),
+                _ibc("Window structure for dialog entitled: Gateway; event=Opened"),
+                "",
+                "null(javax.swing.JRootPane){javax.swing.JRootPane}",
+                "|   null(javax.swing.JLabel){JLabel: <html>Please log in again for U7654321.</html>}",
+                "|   null(javax.swing.JButton){JButton: OK}",
+                "",
+                *_SOCAT_REFUSED,
+            ]
+        )
+        d = wd.diagnose_log(log)
+        assert d.dialog_title == "Gateway"
+        assert d.dialog_text == "Please log in again for [Konto]."
+        assert d.label() == 'hängt nach Neustart an Dialog „Gateway“: "Please log in again for [Konto]."'
+
+    def test_title_with_account_number_is_redacted(self) -> None:
+        log = "\n".join(
+            [*_LOG_EARLIER_FULL_LOGIN, _ibc("detected dialog entitled: U7654321 Notice; event=Opened")]
+        )
+        d = wd.diagnose_log(log)
+        assert d.dialog_title == "[Konto] Notice"
+        assert "U7654321" not in d.label()
+
+    def test_last_opened_titled_dialog_is_named(self) -> None:
+        log = "\n".join(
+            [
+                *_LOG_EARLIER_FULL_LOGIN,
+                _ibc("detected dialog entitled: First; event=Opened"),
+                _ibc("detected dialog entitled: Second; event=Opened"),
+                _ibc("detected dialog entitled: First; event=Closed"),
+                _ibc("detected dialog entitled: First; event=Opened"),
+            ]
+        )
+        assert wd.diagnose_log(log).dialog_title == "First"
+
+    def test_titled_dialog_closed_after_restart_is_unknown(self) -> None:
+        log = "\n".join(
+            [
+                *_LOG_EARLIER_FULL_LOGIN,
+                _ibc("detected dialog entitled: Gateway; event=Opened"),
+                _ibc("detected dialog entitled: Gateway; event=Closed"),
+            ]
+        )
+        assert wd.diagnose_log(log).kind == wd.DIAG_UNKNOWN
+
+    def test_titled_dialog_after_login_click_stays_unknown(self) -> None:
+        # BRO-0166 behaviour after a login click is unchanged: only the
+        # untitled dialog counts there.
+        log = "\n".join(
+            [
+                _ibc("Click button: Log In"),
+                _ibc("detected dialog entitled: Gateway; event=Opened"),
+            ]
+        )
+        assert wd.diagnose_log(log).kind == wd.DIAG_UNKNOWN
+
+    def test_login_click_after_window_is_full_login(self) -> None:
+        d = wd.diagnose_log(_LOG_STUCK_DIALOG)
+        assert d.after_restart is False
+        assert d.label().startswith("hängt an Dialog nach Login")
+
+
+class TestDownDuration:
+    def _live_down(self, state: Path, ntfy: _Ntfy, now: datetime) -> None:
+        _run(_stacks(paper=False), state_file=state, now=now,
+             inspect_map={"live-tws": "unhealthy"}, http_map={"http://live/v1/health": False},
+             ntfy=ntfy, recreate=_Recreate())
+
+    def test_alarm_states_minutes_then_hours(self, tmp_path: Path) -> None:
+        state, ntfy = tmp_path / "s.json", _Ntfy()
+        for i in range(2):
+            self._live_down(state, ntfy, _NOW + timedelta(minutes=15 * i))
+        assert "down seit 15 min (2 Läufe," in ntfy.calls[-1][1]
+
+        # Re-alert after 26 h of the same episode.
+        self._live_down(state, ntfy, _NOW + timedelta(hours=26))
+        assert "down seit 26 h (3 Läufe," in ntfy.calls[-1][1]
+
+    def test_recovery_starts_a_new_episode(self, tmp_path: Path) -> None:
+        state, ntfy = tmp_path / "s.json", _Ntfy()
+        for i in range(2):
+            self._live_down(state, ntfy, _NOW + timedelta(minutes=15 * i))
+        _run(_stacks(paper=False), state_file=state, now=_NOW + timedelta(hours=1),
+             inspect_map={"live-tws": "healthy"}, http_map={"http://live/v1/health": True},
+             ntfy=ntfy, recreate=_Recreate())
+        assert "down_since" not in json.loads(state.read_text())["stacks"]["live"]
+
+        later = _NOW + timedelta(hours=30)
+        for i in range(2):
+            self._live_down(state, ntfy, later + timedelta(minutes=15 * i))
+        assert "down seit 15 min (2 Läufe," in ntfy.calls[-1][1]
+
+    def test_old_state_without_down_since_counts_from_this_run(self, tmp_path: Path) -> None:
+        state, ntfy = tmp_path / "s.json", _Ntfy()
+        state.write_text(json.dumps({"stacks": {"live": {
+            "consecutive_down": 5, "last_alert": None, "recreated_this_episode": False,
+        }}}))
+        self._live_down(state, ntfy, _NOW)
+        assert "down seit 0 min (6 Läufe," in ntfy.calls[-1][1]
+
+    def test_unreadable_down_since_says_unknown(self) -> None:
+        assert wd._down_duration({"down_since": "kaputt"}, _NOW) == "unbekannt"
+        assert wd._down_duration({}, _NOW) == "unbekannt"
