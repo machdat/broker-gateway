@@ -226,8 +226,11 @@ Folge-Karte behoben, nicht im laufenden Code „mal eben angepasst".
   (siehe Sektion 8).
 - **Prometheus-Metriken** unter `/metrics` (kein `/v1`-Prefix):
   Request-Count/Latency pro Endpoint, IBKR-Session-Age,
-  Subscription-Count, Pacing-Violations, Throttle-Extra-Wait.
-- **Healthcheck mit Failure-Modes:** `/v1/health` unprivilegiert,
+  Subscription-Count, Pacing-Violations, Throttle-Extra-Wait,
+  Session-Zustand (`broker_gateway_connected`,
+  `broker_gateway_auth_status`, seit v2.25.0).
+- **Healthcheck mit Failure-Modes:** `/v1/health` unprivilegiert mit
+  Session-Zustand (`status` ok/degraded, `connected`, `auth_status`),
   `/v1/internal/health` admin-geschützt mit IBKR-Detail
   (`auth_lost`, `ibkr_down`, OK).
 
@@ -348,7 +351,7 @@ Kein eigenes Repo-Layout für Consumer — Consumer hängen sich nur an
 
 | Endpoint | Auth | Liefert | Wozu |
 |---|---|---|---|
-| `GET /v1/health` | keiner | `{"status":"ok","version":"1.34.1"}` | Liveness ohne IBKR-Abhängigkeit |
+| `GET /v1/health` | keiner | `{"status":"ok","version":"2.25.0","connected":true,"auth_status":"ok"}`, bei verlorener Session `status` `degraded` | Liveness (HTTP 200) plus Session-Zustand ohne Token (seit v2.25.0, BRO-0169) |
 | `GET /v1/internal/health` | `admin:*` | Roher Backend-Status (`auth_status`) plus stabiler `auth_status_consumer` (`ok`/`down`/`lost`), Heartbeat-Age, Subscription-Count | Readiness mit Detail; Schema gleich für CP- und TWS-Backend |
 | `GET /v1/internal/tws-health` | `admin:*` | TWSClient-spezifische Diagnose (Connect-State, ClientId, Last-Heartbeat); nur sinnvoll unter `BG_BACKEND=tws` (Karte 441b53db) | TWS-Backend-Diagnose |
 | `GET /metrics` | keiner (nur intern) | Prometheus-Format | Scrape vom Pi-Prometheus |
