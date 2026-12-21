@@ -1,10 +1,9 @@
-"""Prometheus-Metrics-Registry.
+"""Prometheus metrics registry.
 
-Single Source of Truth fuer alle Metriken. Module duerfen ausschliesslich
-ueber dieses Modul Metriken registrieren oder updaten - keine ad-hoc-
-Counter im Endpunkt-Code. Custom-Collector liest Live-Werte aus den
-Singletons (AuthLifecycle, SubscriptionManager, ThrottleManager) bei
-jedem Scrape.
+Single source of truth for all metrics. Modules register or update metrics
+only through this module - no ad-hoc counters in endpoint code. A custom
+collector reads live values from the singletons (AuthLifecycle,
+SubscriptionManager, ThrottleManager) on every scrape.
 """
 from __future__ import annotations
 
@@ -19,6 +18,8 @@ from prometheus_client import (
 from prometheus_client.core import GaugeMetricFamily
 from prometheus_client.registry import Collector
 
+from broker_gateway.auth_status import AuthStatus
+
 
 _DEFAULT_LATENCY_BUCKETS = (
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
@@ -26,10 +27,10 @@ _DEFAULT_LATENCY_BUCKETS = (
 
 
 class BrokerGatewayMetrics:
-    """Container fuer alle Service-Metriken.
+    """Container for all service metrics.
 
-    Eine Instanz pro App-Lifespan. Tests koennen eine eigene Registry
-    instanzieren, um die Standard-Registry nicht zu verschmutzen.
+    One instance per app lifespan. Tests can create their own registry so
+    the default registry stays clean.
     """
 
     def __init__(self) -> None:
@@ -55,7 +56,7 @@ class BrokerGatewayMetrics:
             registry=self.registry,
         )
 
-        # Gauges via Custom-Collector (Live-Werte beim Scrape).
+        # Gauges via custom collector (live values at scrape time).
         self._collector: _LiveCollector | None = None
 
     def attach_live_collector(self, collector: "_LiveCollector") -> None:
@@ -69,7 +70,7 @@ class BrokerGatewayMetrics:
 
 
 class _LiveCollector(Collector):
-    """Liest beim Scrape Live-Werte aus den Singletons."""
+    """Read live values from the singletons at scrape time."""
 
     def __init__(
         self,
@@ -90,6 +91,26 @@ class _LiveCollector(Collector):
         )
         session_age.add_metric([], snap.session_age_s if snap.session_age_s is not None else -1.0)
         yield session_age
+
+        # BRO-0169: session state without a token. connected follows
+        # /v1/health and /v1/status (auth_status == ok); auth_status is a
+        # state set with exactly one series at 1.
+        current = AuthStatus(snap.auth_status)
+        connected = GaugeMetricFamily(
+            "broker_gateway_connected",
+            "1, wenn die IBKR-Session nutzbar ist (auth_status=ok), sonst 0.",
+        )
+        connected.add_metric([], 1.0 if current is AuthStatus.OK else 0.0)
+        yield connected
+
+        auth_status = GaugeMetricFamily(
+            "broker_gateway_auth_status",
+            "Aktueller auth_status des Lifecycles (genau ein Wert ist 1).",
+            labels=("status",),
+        )
+        for value in AuthStatus:
+            auth_status.add_metric([value.value], 1.0 if value is current else 0.0)
+        yield auth_status
 
         sub_count = GaugeMetricFamily(
             "broker_gateway_subscription_count",

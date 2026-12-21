@@ -1,7 +1,8 @@
 # Runbook: tws-Stack-Recovery + Watchdog
 
 **Karte:** `53c10ff4` · **Bezug:** v2.5.3 (Socket-Reconnect `6dbf3026`),
-v2.5.5 (Listener-Healthcheck `c7daadee`)
+v2.5.5 (Listener-Healthcheck `c7daadee`), v2.25.0 (Session-Zustand in
+`/v1/health`, Befund Dezember 2026, `BRO-0169`)
 
 Dieses Runbook deckt den Fall ab, dass ein tws-Stack
 (`broker-gateway-tws` live bzw. `broker-gateway-paper-tws`) nicht mehr
@@ -20,10 +21,20 @@ docker inspect -f '{{.State.Health.Status}}' broker-gateway-tws
 #   unhealthy -> Listener tot  = Vorfall-Zustand
 #   starting  -> faehrt gerade hoch (kurz abwarten)
 
-# gateway-Sicht (Token aus dem Container):
+# Session-Zustand aus gateway-Sicht, ohne Token (seit v2.25.0, BRO-0169):
+curl -s http://localhost:4000/v1/health
+#   "status":"ok","connected":true             -> Session nutzbar
+#   "status":"degraded","auth_status":"tws_down"     -> gateway erreicht den Listener nicht
+#   "status":"degraded","auth_status":"session_lost" -> Socket offen, API nicht bereit
+curl -s http://localhost:4000/metrics | grep -E '^broker_gateway_(connected|auth_status)'
+
+# gateway-Sicht mit Detail (Token aus dem Container):
 TOK=$(docker exec broker-gateway printenv BG_BOOTSTRAP_ADMIN_TOKEN)
 curl -s -H "Authorization: Bearer $TOK" http://localhost:4000/v1/internal/tws-health
 ```
+
+Bis v2.24 antwortete `/v1/health` auch bei `tws_down` mit `"status":"ok"`.
+Ein Abnehmer wie algotrade-backtest konnte den Ausfall dort nicht sehen.
 
 ### Zwei Fehlerklassen unterscheiden
 
@@ -33,6 +44,8 @@ curl -s -H "Authorization: Bearer $TOK" http://localhost:4000/v1/internal/tws-he
 | IB-Gateway-Java-Prozess **tot** (Listener weg) | Crash/OOM/IBKR-Kick/Saturday-Reset | ❌ Reconnect laeuft ins Leere (kein Listener) → **force-recreate noetig** |
 | Login haengt am **Versions-Dialog**, Listener kommt nie hoch | IBKR hat die laufende IB-Gateway-Version abgekuendigt | ❌ auch ein force-recreate startet dieselbe alte Version → **Versionswechsel nach Abschnitt 7** |
 | Login haengt an einem **anderen Dialog** nach dem Login | je nach Dialogtext | ❌ Recreate hilft nicht → **Abschnitt 8** |
+| Montag nach dem Auto-Restart: Dialog **„Gateway“**, kein 2FA-Push, Listener kommt nie hoch | vermutlich die wöchentliche Pflichtanmeldung bei IBKR, für die das autorestart-Token nicht reicht (seit 09.11.2026 jeden Montag, Dialogtext noch unbekannt) | ❌ Warten hilft nicht, es kommt kein Push → **Recreate mit 2FA** (Abschnitt 4, Button im Alarm), Hintergrund Abschnitt 5 |
+| Listener **offen**, IBKR verlangt „Re-login is required“, 2FA-Push alle rund 10 min | Ursache offen, beobachtet rund 9 min nach einer vollen Anmeldung (08.12. und 16.12.2026) | ❌ Push am Handy bestätigen. `/v1/health` und Watchdog sehen diesen Zustand bisher **nicht** (Folgekarte `BRO-0170`) |
 
 Der zweite Fall ist der Vorfall vom 22.–28.06.2026: ~6 Tage Live unbemerkt
 down, weil der Listener-Prozess gestorben war und es weder Auto-Recreate
@@ -115,10 +128,23 @@ geprueft (Docker-Health + `GET /v1/health`). Bei **dauerhaftem** Down
 - **Befund aus dem tws-Log** (Karte `BRO-0166`): bei Down nennt der
   Alarm, ob tws auf 2FA wartet oder nach dem Login an einem Dialog hängt
   (mit Dialogtext), und nach einem erfolglosen Paper-Recreate einmal, dass
-  ein Recreate nicht hilft. Details in Abschnitt 8.
+  ein Recreate nicht hilft. Seit `BRO-0169` auch nach einem Auto-Restart
+  ohne Login-Klick (Montag, Versions-Dialog). Details in Abschnitt 8.
+- **Ausfalldauer** (Karte `BRO-0169`): der Alarm nennt, wie lange die
+  Episode schon läuft, etwa `live-tws down seit 26 h (105 Läufe, …)`.
+  Ein Alarm am Montagmorgen nach dem Auto-Restart ist Routine, derselbe
+  Alarm am Dienstagabend nicht. Bis v2.24 stand dort nur die Laufzahl,
+  und die Alarme vom Dezember 2026 sahen aus wie die Routine.
 
 State liegt in `/var/lib/broker-gateway/tws-watchdog-state.json`, Logs in
-`/var/log/tws-watchdog.log`.
+`/var/log/tws-watchdog.log`. Die Logzeilen tragen keine Zeitstempel. Die
+Zeit eines Laufs steht im Journal (`journalctl -u tws-watchdog.service`),
+dessen Starts den Zeilen im Log eins zu eins entsprechen.
+
+Der Watchdog prüft die HTTP-Antwort von `/v1/health` (200 oder nicht),
+nicht deren Inhalt. Ein `"status":"degraded"` bei laufendem Prozess ist für
+ihn kein Down-Signal. Den Down erkennt er weiter am Docker-Health des
+tws-Containers.
 
 ### Installation auf cma-pi-1
 
@@ -279,12 +305,28 @@ absichtlich NICHT gesetzt. Dieser verbleibende woechentliche Restart
 wird ueber den reaktiven Remote-Trigger (Abschnitt 4, Remote-Restart
 Live) bequem vom Handy ausloesbar gemacht.
 
+**Wie der wöchentliche Fall wirklich aussieht** (Befund `BRO-0169`,
+Dezember 2026): Er zeigt sich nicht am Sonntag, sondern beim ersten
+Auto-Restart danach, Montag 06:00 Container-Zeit (05:00 UTC). Das Token
+wird gefunden (`autorestart file … found`), danach öffnet sich ein Dialog
+mit dem Titel „Gateway“. Vermutlich lehnt IBKR das Token beim ersten
+Neustart nach dem wöchentlichen Reset ab, belegt ist das erst mit dem
+Dialogtext. IBC versucht keinen Login, es kommt **kein
+2FA-Push**, der Listener bleibt zu. Seit 09.11.2026 lief das jeden Montag
+so, bis 30.11. war es nach höchstens 2,5 h behoben, am 07.12. erst nach
+27 h und am 14.12. nach 42 h. Am Montagmorgen heißt das: nicht auf einen
+Push warten, sondern den Recreate über den Button im Alarm auslösen
+(Abschnitt 4) und die dann folgende 2FA bestätigen. Der Text des Dialogs
+„Gateway“ ist noch unbekannt, siehe Abschnitt 8.
+
 ### Verifikationsstatus
 
-**Empirisch noch offen.** Die Config-Zeile allein ist kein Beleg, dass
-IBCs `AutoRestartTime` den server-erzwungenen IBKR-Logoff zuverlaessig
-vorwegnimmt. Verifikation erfordert einen echten Tageswechsel auf
-Live:
+**Für den täglichen Wechsel bestätigt** (04.07.2026, im Dezember 2026 an
+jedem Tag außer Montag `autorestart file … found` und Login ohne 2FA).
+Ein force-recreate verwirft das Token, weil `Jts` nicht als Volume
+eingebunden ist. Der Login danach braucht immer die volle Anmeldung mit
+2FA (`autorestart file not found: full authentication will be required`).
+Prüfen nach einem Tageswechsel:
 
 ```bash
 # Am naechsten Morgen nach dem konfigurierten AUTO_RESTART_TIME pruefen:
@@ -308,6 +350,41 @@ Recovery-Recreate die Logs sichern:
 ```bash
 docker logs broker-gateway-tws > /tmp/tws-crash-$(date +%Y%m%d-%H%M).log 2>&1
 ```
+
+`ops/recreate-tws-live.sh` (Button im Alarm) legt diesen Dump selbst an,
+als `/tmp/tws-crash-YYYYMMDD-HHMMSS.log`. Die Dumps enthalten Kontonummern
+und bleiben auf dem Pi.
+
+**Zeitzonen im tws-Log:** socat-Zeilen und alles vor `Starting Gateway`
+stehen in UTC, die IBC-Zeilen danach in Container-Zeit (CET, UTC+1).
+Vor dem Vergleich mit Journal und Abnehmer-Logs umrechnen.
+
+### Befund Dezember 2026 (`BRO-0169`)
+
+Live war dreimal lange down (Zeiten UTC, aus Journal `tws-watchdog.service`
+und den Dumps):
+
+| Phase | Zeitraum | Ursache | Behoben durch |
+|-------|----------|---------|---------------|
+| A | Mo 07.12. 05:30 bis Di 08.12. 08:15 | Montag-Auto-Restart (Abschnitt 5) | Recreate mit 2FA |
+| B | Mo 14.12. 05:31 bis Mi 16.12. 00:00 | Montag-Auto-Restart, Dialog „Gateway“. Der Recreate am 15.12. 01:02 hing nach 2FA an einem titellosen Dialog (Text unbekannt), erst der zweite am 16.12. 00:06 kam durch | zweiter Recreate mit 2FA |
+| C | Do 17.12. 05:31 bis Sa 19.12. 13:45 | IBKR kündigte 10.45.1f ab, Versions-Dialog (Abschnitt 7) | Wechsel auf 10.50.1l (`BRO-0165`) |
+
+Danach, 16.12. 00:15 bis 04:51: Listener offen, aber „Re-login is
+required“ mit 2FA-Push rund alle 10 min, nachts unbestätigt. Für den
+Watchdog war das UP.
+
+Der Watchdog hat in allen drei Phasen alarmiert, die Pushes kamen an. Sie
+nannten aber weder Dauer noch Befund und sahen aus wie der Routine-Alarm
+vom Montagmorgen. Das beheben die Ausfalldauer (Abschnitt 3) und der
+Befund nach Auto-Restart (Abschnitt 8).
+
+Nebenbefunde ohne Bezug zum Session-Verlust:
+- **ConnectError beim Abnehmer am 17.12. 22:32:** cma-pi-2 konnte den
+  Namen `cma-pi-1` von 17.12. 09:01 bis 18.12. 10:41 nicht auflösen
+  (Namensauflösung auf cma-pi-2, kein Gateway-Problem).
+- **Error 162 (Pacing) am 16.12.:** trat bei laufender Session auf und
+  hängt nicht mit dem Session-Verlust zusammen. Ob es echtes Pacing war, ist offen, weil das Gateway jeden 162 außer „no data“ als Pacing meldet und den Originaltext nur ins flüchtige Container-Log schreibt (`BRO-0171`).
 
 Verwandt: [`03-deployment.md`](../03-deployment.md) (Deploy/Restart),
 Memory `project_live_recovery_workflow`.
@@ -440,13 +517,22 @@ läuft in denselben Dialog (Paper-Auto-Recovery am 17.12.2026 23:15 UTC).
 
 Ist ein Stack down, liest `scripts/tws_watchdog.py` die letzten
 20 000 Zeilen von `docker logs` des tws-Containers und ordnet den Abschnitt
-nach dem letzten Login-Klick ein. Der Befund steht im ntfy-Text:
+nach dem letzten Login-Klick ein. Öffnet sich danach ein neues
+Login-Fenster ohne Klick (`Login dialog WINDOW_OPENED`, Auto-Restart mit
+Token), beginnt der Abschnitt dort (seit `BRO-0169`). Der Befund steht im
+ntfy-Text:
 
 | Befund im Alarm | Bedingung im Log |
 |-----------------|------------------|
 | `wartet auf 2FA (Dialog Second Factor Authentication offen)` | Dialog `Second Factor Authentication` geöffnet, nicht geschlossen |
-| `hängt an Dialog nach Login: "<Dialogtext>"` | titelloser Dialog offen, kein `Configuration tasks completed` |
+| `hängt an Dialog nach Login: "<Dialogtext>"` | nach Login-Klick: titelloser Dialog offen, kein `Configuration tasks completed` |
+| `hängt nach Neustart an Dialog: "<Dialogtext>"` | nach Auto-Restart: titelloser Dialog offen, kein `Configuration tasks completed` (17.12.2026, Versions-Dialog) |
+| `hängt nach Neustart an Dialog „<Titel>“: "<Dialogtext>"` | nach Auto-Restart: betitelter Dialog offen, kein `Configuration tasks completed` (Montag, Dialog „Gateway“) |
 | kein Befund, Text wie bisher | alles andere |
+
+Gegen die acht Dumps vom 15. bis 19.12.2026 geprüft: Alle sechs aus den
+Ausfällen bekommen einen Befund, der Dump nach dem erfolgreichen Wechsel
+und die laufenden Container keinen.
 
 Den Dialogtext kennt der Watchdog nur, weil IBC die Fensterstruktur
 titelloser Dialoge beim Öffnen loggt: `compose.yaml` setzt dafür im
@@ -458,6 +544,15 @@ für diese beiden IBC-Einstellungen keine Variable. Deshalb ersetzt ein
 das Image-eigene `run.sh`. Die Einstellung wirkt erst nach einem Recreate
 des tws-Containers. Ohne sie meldet der Watchdog
 `hängt an Dialog nach Login (Dialogtext nicht im Log)`.
+
+`untitled` erfasst den betitelten Dialog „Gateway“ vom Montag nicht, der
+Alarm nennt dann nur den Titel. Um dessen Text einmal zu sehen, gibt es
+zwei Wege. Ohne Konfigurationsänderung hilft das Bildschirmfoto aus
+Schritt 2 unten, aufgenommen am Montagmorgen vor dem Recreate. Dauerhaft
+geht es mit `BG_TWS_LOG_STRUCTURE_SCOPE=unknown` in der Pi-`.env`
+(alle Fenster, die IBC nicht kennt). Das wirkt erst nach dem nächsten
+Recreate des Live-tws und vergrößert das Log, deshalb bewusst kein
+Default.
 
 Übernommen werden nur Texte aus Labels, Textbereichen (`JTextArea`,
 `JTextPane`) und Meldungsboxen, ohne HTML und auf 300 Zeichen gekürzt. Kontonummern

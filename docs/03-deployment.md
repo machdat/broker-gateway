@@ -205,9 +205,9 @@ KanPrompt-API-Key. Anleitung: [`ops/systemd/README.md`](../ops/systemd/README.md
 
 | Endpoint | Zweck | Erwartung |
 |---|---|---|
-| `GET http://localhost:4000/v1/health` | Liveness, kein Auth | `{"status":"ok","version":"1.11.0"}` |
+| `GET http://localhost:4000/v1/health` | Liveness und Session-Zustand, kein Auth | HTTP 200 mit `"status":"ok"`, `"connected":true`, `"auth_status":"ok"`. Bei verlorener Session `"status":"degraded"` und der Rohwert, etwa `"auth_status":"tws_down"` |
 | `GET http://localhost:4000/v1/internal/health` (admin-Bearer) | IBKR-Auth-Status, Tickle-Age, Subscription-Count | `cp_reachable: true`, `session_status: "ok"`, `last_tickle` < 60 s alt |
-| `GET http://localhost:4000/metrics` | Prometheus-Scrape | Metriken-Bytes |
+| `GET http://localhost:4000/metrics` | Prometheus-Scrape | Metriken-Bytes, darunter `broker_gateway_connected 1.0` |
 | `docker compose ps gateway` | Compose-Healthcheck | `healthy` |
 | `docker compose ps cpgateway` | Compose-Healthcheck | `healthy` (HTTP 401 zählt als lebendig) |
 

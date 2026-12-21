@@ -1,8 +1,8 @@
-"""Die Service-Version steht nur in pyproject.toml (BRO-0168).
+"""The service version lives only in pyproject.toml (BRO-0168).
 
-``broker_gateway.__version__``, ``GET /v1/health`` und der Image-Tag des
-gateway-Service in ``compose.yaml`` müssen ihr folgen. Weicht eine Stelle
-ab, wird dieser Test rot.
+``broker_gateway.__version__``, ``GET /v1/health`` and the image tag of the
+gateway service in ``compose.yaml`` must follow it. If one of them differs,
+this test fails.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def test_health_reports_pyproject_version() -> None:
     response = TestClient(app).get("/v1/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "version": _pyproject_version()}
+    assert response.json()["version"] == _pyproject_version()
 
 
 def test_compose_gateway_image_tag_matches_pyproject() -> None:

@@ -4,6 +4,40 @@ Alle bemerkenswerten Änderungen am Service. Format lose an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt;
 SemVer in `pyproject.toml`.
 
+## [2.25.0] - 2026-12-20 (Karte BRO-0169: Session-Zustand ohne Token, Alarm mit Dauer und Befund nach Auto-Restart)
+
+Live war im Dezember 2026 dreimal lange down (07./08.12., 14. bis 16.12.,
+17. bis 19.12.). `GET /v1/health` meldete dabei `"status":"ok"`, und die
+Alarme des Watchdogs kamen an, sahen aber aus wie der Routine-Alarm vom
+Montagmorgen. Befund und Zeitleiste in `docs/runbooks/tws-recovery.md`
+Abschnitt 6.
+
+- **`/v1/health` mit Session-Zustand.** Neu sind `connected` und
+  `auth_status`. `status` ist nur noch `ok`, solange die IBKR-Session
+  nutzbar ist, sonst `degraded`. HTTP bleibt immer 200, ohne Token wie
+  bisher. Ohne verdrahteten Lifecycle sind beide Felder `null`.
+  Verhaltensänderung: Wer bisher nur `"status":"ok"` als Lebenszeichen
+  las, sieht bei verlorener Session jetzt `degraded`.
+  `ops/cutover-tws.sh` wartet damit auf eine nutzbare Session,
+  `scripts/paper_session_check.py` scheitert bei toter Session schon an
+  Probe 1 und zeigt den `auth_status`. Der Watchdog wertet nur HTTP 200
+  aus und ist nicht betroffen.
+- **Metriken.** `broker_gateway_connected` (0 oder 1) und
+  `broker_gateway_auth_status{status="…"}` (genau eine Reihe 1) in
+  `/metrics`.
+- **Watchdog: Befund nach Auto-Restart.** Die Log-Einordnung setzt auch
+  beim neuen Login-Fenster ohne Login-Klick an. Damit bekommen der
+  Montag-Fall (Dialog „Gateway“) und der Versions-Dialog nach dem
+  Auto-Restart einen Befund, den BRO-0166 nicht fand. Betitelte Dialoge
+  zählen nach einem Neustart mit, ihr Titel steht geschwärzt im Alarm.
+- **Watchdog: Ausfalldauer im Alarm.** `live-tws down seit 26 h (105 Läufe,
+  …)` statt nur der Laufzahl. Ältere State-Dateien ohne Startzeit zählen
+  ab dem ersten Lauf nach dem Update.
+- **Ausrollen.** Neues gateway-Image auf beiden Stacks, nur der
+  gateway-Service, tws bleibt unberührt (kein 2FA). Der Watchdog läuft aus
+  dem Live-Clone und nimmt die Änderung mit dem `git pull` dort.
+  Editable-Install nach dem Bump neu installieren (`pip install -e .`).
+
 ## [2.24.1] - 2026-12-19 (Karte BRO-0168: eine Versionsnummer für Health, Paket und Image)
 
 Nach dem Ausrollen von v1.1.0 meldete `GET /v1/health` auf beiden Stacks
