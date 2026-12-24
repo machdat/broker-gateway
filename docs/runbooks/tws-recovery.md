@@ -384,7 +384,7 @@ Nebenbefunde ohne Bezug zum Session-Verlust:
   Namen `cma-pi-1` von 17.12. 09:01 bis 18.12. 10:41 nicht auflösen
   (Namensauflösung auf cma-pi-2, kein Gateway-Problem).
 - **Error 162 (Pacing) am 16.12.:** trat bei laufender Session auf und
-  hängt nicht mit dem Session-Verlust zusammen. Ob es echtes Pacing war, ist offen, weil das Gateway jeden 162 außer „no data“ als Pacing meldet und den Originaltext nur ins flüchtige Container-Log schreibt (`BRO-0171`).
+  hängt nicht mit dem Session-Verlust zusammen. Ob es echtes Pacing war, ist offen, weil das Gateway jeden 162 außer „no data“ als Pacing meldet und den Originaltext nur ins flüchtige Container-Log schreibt (`BRO-0171`). Seit v2.26.0 trägt die Antwort den Originaltext in `error.extra.ibkr_message`, und nur ein Pacing-Text ergibt 429.
 
 Verwandt: [`03-deployment.md`](../03-deployment.md) (Deploy/Restart),
 Memory `project_live_recovery_workflow`.

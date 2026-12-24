@@ -49,6 +49,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from broker_gateway.tws.ib_errors import (
     collect_request_errors,
     first_fatal_ib_error,
+    map_hmds_error,
 )
 
 if TYPE_CHECKING:
@@ -307,21 +308,15 @@ def _map_scan_row(data: Any) -> ScanRow:
 def _map_scanner_error_code(code: int, message: str) -> HTTPException:
     """Mappt einen IBKR-Scanner-Fehlercode auf HTTPException.
 
-    Exakter Code-Vergleich, kein Substring: Error 162 (Pacing) -> 429. Der
+    Exakter Code-Vergleich, kein Substring: Error 162 -> je nach Text 429
+    (Pacing) oder 502, siehe :func:`map_hmds_error`. Der
     Code 10162 ('market data not subscribed') enthaelt den Teilstring '162',
     ist aber ein dauerhafter Berechtigungsfehler und darf NICHT als Retry
     (429) erscheinen -> 422. Der echte IBKR-Code steht als ``ibkr_code`` im
     Detail, damit der Konsument die Ursache kennt.
     """
     if code == 162:
-        return HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "code": "ibkr_pacing_violation",
-                "message": "IBKR-Pacing-Limit erreicht (Error 162). Spaeter erneut.",
-                "ibkr_code": 162,
-            },
-        )
+        return map_hmds_error(message)
     return HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         detail={

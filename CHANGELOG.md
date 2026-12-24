@@ -4,6 +4,19 @@ Alle bemerkenswerten Änderungen am Service. Format lose an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt;
 SemVer in `pyproject.toml`.
 
+## [2.26.0] - 2026-12-24 (Karte BRO-0171: Error 162 mit Originaltext von IBKR)
+
+Das Gateway meldete jeden IBKR-Error 162 außer „no data“ als Pacing-Limit
+mit festem Text, obwohl IBKR den Code für mehrere HMDS-Fehler nutzt. Der
+Originaltext stand nur im Container-Log.
+
+- **`ibkr_message`.** Antworten zu Error 162 (Historik, Fundamentals,
+  Scanner) tragen in `error.extra` den Originaltext, Konto-IDs durch
+  `<account>` ersetzt.
+- **Verhaltensänderung.** Nur ein Text mit „pacing violation“ bleibt
+  `429 ibkr_pacing_violation`. Jeder andere 162 ist jetzt
+  `502 ibkr_hmds_error`. API-Spec v1.55.0, Abschnitt 4.3.
+
 ## [2.25.0] - 2026-12-20 (Karte BRO-0169: Session-Zustand ohne Token, Alarm mit Dauer und Befund nach Auto-Restart)
 
 Live war im Dezember 2026 dreimal lange down (07./08.12., 14. bis 16.12.,
