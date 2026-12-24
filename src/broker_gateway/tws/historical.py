@@ -37,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from broker_gateway.tws.ib_errors import (
     collect_request_errors,
     first_fatal_ib_error,
+    map_hmds_error,
 )
 from broker_gateway.tws.types import Bar
 
@@ -379,7 +380,7 @@ class TWSHistoricalService:
             # auch "HMDS query returned no data" - ein legitim leeres Ergebnis,
             # KEIN Retry-Fall. Diesen eng umrissenen Sub-Case (nur bei exaktem
             # Code 162 + no-data-Message; kein Rueckfall zum 10162-Teilstring-
-            # Bug) als leere 200 durchreichen statt als 429.
+            # Bug) als leere 200 durchreichen statt als Fehler.
             if error_code == 162 and "query returned no data" in error_string.lower():
                 logger.info(
                     "IBKR-162 no-data (conid=%s): legitim leeres Ergebnis",
@@ -482,7 +483,8 @@ class TWSHistoricalService:
 def _map_historical_error_code(code: int, message: str) -> HTTPException:
     """Mappt einen IBKR-Historik-/Fundamentals-Fehlercode auf HTTPException.
 
-    Exakter Code-Vergleich, kein Substring: Error 162 (Pacing) -> 429. Der
+    Exakter Code-Vergleich, kein Substring: Error 162 -> je nach Text 429
+    (Pacing) oder 502, siehe :func:`map_hmds_error`. Der
     Code 10162 ('market data not subscribed') enthaelt den Teilstring '162',
     ist aber ein Berechtigungs-/Verfuegbarkeitsfehler und darf NICHT als Retry
     (429) erscheinen -> 404. Error 200 ('no security definition') -> 404
@@ -498,14 +500,7 @@ def _map_historical_error_code(code: int, message: str) -> HTTPException:
     ueber den nackten HTTP-Status.
     """
     if code == 162:
-        return HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "code": "ibkr_pacing_violation",
-                "message": "IBKR-Pacing-Limit erreicht (Error 162). Spaeter erneut.",
-                "ibkr_code": 162,
-            },
-        )
+        return map_hmds_error(message)
     if code == 200:
         return HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

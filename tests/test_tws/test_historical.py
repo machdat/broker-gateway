@@ -365,6 +365,27 @@ class TestHistoricalBars:
         assert exc_info.value.status_code == 429
         assert exc_info.value.detail["code"] == "ibkr_pacing_violation"
         assert exc_info.value.detail["ibkr_code"] == 162
+        assert (
+            exc_info.value.detail["ibkr_message"]
+            == "Historical Market Data pacing violation"
+        )
+
+    async def test_non_pacing_162_event_maps_to_502_with_ibkr_text(self) -> None:
+        text = (
+            "Historical Market Data Service error message:No market data "
+            "permissions for ISLAND STK"
+        )
+        client = _make_client(
+            bars=[], hist_req_id=7, hist_error_events=[(7, 162, text)]
+        )
+        service = TWSHistoricalService(client, historical_pacing_s=0.0)
+        with pytest.raises(HTTPException) as exc_info:
+            await service.historical_bars(1, bar_size=BAR_SIZE_DAILY, duration="1 D")
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.detail["code"] == "ibkr_hmds_error"
+        assert exc_info.value.detail["ibkr_code"] == 162
+        assert exc_info.value.detail["ibkr_message"] == text
+        assert text in exc_info.value.detail["message"]
 
     async def test_no_security_definition_200_event_maps_to_404(self) -> None:
         client = _make_client(
@@ -589,6 +610,7 @@ class TestFundamentals:
         assert exc_info.value.status_code == 429
         assert exc_info.value.detail["code"] == "ibkr_pacing_violation"
         assert exc_info.value.detail["ibkr_code"] == 162
+        assert exc_info.value.detail["ibkr_message"] == "pacing violation"
 
     async def test_reject_empty_container_not_returned_as_garbage(self) -> None:
         # ib_async loest das Future im Reject-Fall mit einer leeren Liste []

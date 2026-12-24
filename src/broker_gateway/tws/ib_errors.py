@@ -18,16 +18,20 @@ Fehlerstatus (Silent-Failure). Dieses Modul kapselt den korrekten Pfad:
    eigenen ``reqId`` (fremde Requests am geteilten IB-Handle werden ignoriert)
    und laesst benigne Codes durch (kein Fehler).
 3. Das endpunktspezifische HTTP-Status-Mapping (Scanner vs. Historik) bleibt
-   bewusst beim jeweiligen Adapter - die Codes unterscheiden sich.
+   bewusst beim jeweiligen Adapter - die Codes unterscheiden sich. Ausnahme ist
+   Code 162 (:func:`map_hmds_error`), der fuer beide Adapter gleich gilt.
 
 Der Scanner (``tws/scanner.py``) und der Historik-Adapter (``tws/historical.py``)
 teilen sich diesen Helper (DRY, ein einziger Fix-Ort).
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
+
+from fastapi import HTTPException, status
 
 
 # IBKR-Fehlercodes, die ib_async als Warnings behandelt (wrapper.error,
@@ -36,6 +40,41 @@ from typing import Any
 IB_REQUEST_WARNING_CODES: frozenset[int] = frozenset(
     {105, 110, 165, 321, 329, 399, 404, 434, 492, 10167}
 )
+
+
+# IBKR account IDs: individual (U), paper (DU, optionally followed by one
+# letter), advisor (F, DF) and paper advisor master (DI).
+_ACCOUNT_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:DU[A-Z]?|DF|DI|U|F)\d{5,}(?![A-Za-z0-9])"
+)
+
+
+def redact_account_ids(message: str) -> str:
+    return _ACCOUNT_ID_RE.sub("<account>", message)
+
+
+def map_hmds_error(message: str) -> HTTPException:
+    """Map IBKR error 162, which covers several HMDS failures, by its text."""
+    ibkr_message = redact_account_ids(message)
+    if "pacing violation" in message.lower():
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "ibkr_pacing_violation",
+                "message": "IBKR-Pacing-Limit erreicht (Error 162). Spaeter erneut.",
+                "ibkr_code": 162,
+                "ibkr_message": ibkr_message,
+            },
+        )
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail={
+            "code": "ibkr_hmds_error",
+            "message": f"IBKR meldet einen HMDS-Fehler (Error 162): {ibkr_message}",
+            "ibkr_code": 162,
+            "ibkr_message": ibkr_message,
+        },
+    )
 
 
 def is_benign_ib_code(code: int) -> bool:

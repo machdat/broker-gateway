@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from eventkit import Event
 
 from broker_gateway.tws.ib_errors import (
@@ -20,7 +21,65 @@ from broker_gateway.tws.ib_errors import (
     collect_request_errors,
     first_fatal_ib_error,
     is_benign_ib_code,
+    map_hmds_error,
+    redact_account_ids,
 )
+
+
+# --------------------------------------------------------------------------
+# redact_account_ids / map_hmds_error
+# --------------------------------------------------------------------------
+
+
+class TestRedactAccountIds:
+    @pytest.mark.parametrize(
+        "account",
+        [
+            "U1234567",
+            "DU1234567",
+            "DUQ123456",
+            "DUP123456",
+            "F1234567",
+            "DF1234567",
+            "DI1234567",
+        ],
+    )
+    def test_account_id_is_replaced(self, account: str) -> None:
+        assert (
+            redact_account_ids(f"rejected for {account}: no permission")
+            == "rejected for <account>: no permission"
+        )
+
+    def test_underscore_does_not_shield_an_account_id(self) -> None:
+        assert redact_account_ids("acct_U1234567_x") == "acct_<account>_x"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "No historical market data for AAPL/SMART@SMART Last 1 day",
+            "conid U12 and ISIN US0378331005",
+            "request XU1234567 and U1234567A",
+        ],
+    )
+    def test_other_tokens_stay(self, text: str) -> None:
+        assert redact_account_ids(text) == text
+
+
+class TestMapHmdsError:
+    def test_pacing_text_is_matched_case_insensitively(self) -> None:
+        exc = map_hmds_error("Historical data request Pacing Violation")
+        assert exc.status_code == 429
+
+    def test_the_word_pacing_alone_is_not_a_violation(self) -> None:
+        assert map_hmds_error("pacing settings rejected").status_code == 502
+
+    @pytest.mark.parametrize(
+        "text", ["pacing violation DUQ123456", "no permission for DUQ123456"]
+    )
+    def test_detail_carries_no_account_id(self, text: str) -> None:
+        exc = map_hmds_error(text)
+        assert "DUQ123456" not in str(exc.detail)
+        assert exc.detail["ibkr_message"].endswith("<account>")
 
 
 # --------------------------------------------------------------------------

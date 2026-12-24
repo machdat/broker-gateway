@@ -316,6 +316,22 @@ class TestScan:
         assert exc_info.value.status_code == 429
         assert exc_info.value.detail["code"] == "ibkr_pacing_violation"
         assert exc_info.value.detail["ibkr_code"] == 162
+        assert exc_info.value.detail["ibkr_message"] == "market data pacing violation"
+
+    async def test_non_pacing_162_event_maps_to_502_with_ibkr_text(self) -> None:
+        text = (
+            "Historical Market Data Service error message:Trading TWS session is "
+            "connected from a different IP address"
+        )
+        client = _make_client(
+            scan_result=[], scan_req_id=7, error_events=[(7, 162, text)]
+        )
+        service = TWSScannerService(client)
+        with pytest.raises(HTTPException) as exc_info:
+            await service.scan(scan_code="TOP_PERC_GAIN")
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.detail["code"] == "ibkr_hmds_error"
+        assert exc_info.value.detail["ibkr_message"] == text
 
     async def test_benign_no_results_165_returns_empty(self) -> None:
         # Code 165 (no matching results) ist ein legitimer Leerlauf, KEIN Fehler.

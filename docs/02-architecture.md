@@ -351,7 +351,7 @@ Kein eigenes Repo-Layout für Consumer — Consumer hängen sich nur an
 
 | Endpoint | Auth | Liefert | Wozu |
 |---|---|---|---|
-| `GET /v1/health` | keiner | `{"status":"ok","version":"2.25.0","connected":true,"auth_status":"ok"}`, bei verlorener Session `status` `degraded` | Liveness (HTTP 200) plus Session-Zustand ohne Token (seit v2.25.0, BRO-0169) |
+| `GET /v1/health` | keiner | `{"status":"ok","version":"2.26.0","connected":true,"auth_status":"ok"}`, bei verlorener Session `status` `degraded` | Liveness (HTTP 200) plus Session-Zustand ohne Token (seit v2.25.0, BRO-0169) |
 | `GET /v1/internal/health` | `admin:*` | Roher Backend-Status (`auth_status`) plus stabiler `auth_status_consumer` (`ok`/`down`/`lost`), Heartbeat-Age, Subscription-Count | Readiness mit Detail; Schema gleich für CP- und TWS-Backend |
 | `GET /v1/internal/tws-health` | `admin:*` | TWSClient-spezifische Diagnose (Connect-State, ClientId, Last-Heartbeat); nur sinnvoll unter `BG_BACKEND=tws` (Karte 441b53db) | TWS-Backend-Diagnose |
 | `GET /metrics` | keiner (nur intern) | Prometheus-Format | Scrape vom Pi-Prometheus |
