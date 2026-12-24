@@ -42,9 +42,11 @@ IB_REQUEST_WARNING_CODES: frozenset[int] = frozenset(
 )
 
 
-# IBKR account IDs: individual (U), paper (DU), advisor (F, DF) and paper
-# advisor master (DI).
-_ACCOUNT_ID_RE = re.compile(r"(?<![A-Za-z0-9])(?:DU|DF|DI|U|F)\d{5,}(?![A-Za-z0-9])")
+# IBKR account IDs: individual (U), paper (DU, optionally followed by one
+# letter), advisor (F, DF) and paper advisor master (DI).
+_ACCOUNT_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:DU[A-Z]?|DF|DI|U|F)\d{5,}(?![A-Za-z0-9])"
+)
 
 
 def redact_account_ids(message: str) -> str:

@@ -33,7 +33,16 @@ from broker_gateway.tws.ib_errors import (
 
 class TestRedactAccountIds:
     @pytest.mark.parametrize(
-        "account", ["U1234567", "DU1234567", "F1234567", "DF1234567", "DI1234567"]
+        "account",
+        [
+            "U1234567",
+            "DU1234567",
+            "DUQ123456",
+            "DUP123456",
+            "F1234567",
+            "DF1234567",
+            "DI1234567",
+        ],
     )
     def test_account_id_is_replaced(self, account: str) -> None:
         assert (
@@ -65,11 +74,11 @@ class TestMapHmdsError:
         assert map_hmds_error("pacing settings rejected").status_code == 502
 
     @pytest.mark.parametrize(
-        "text", ["pacing violation DU1234567", "no permission for DU1234567"]
+        "text", ["pacing violation DUQ123456", "no permission for DUQ123456"]
     )
     def test_detail_carries_no_account_id(self, text: str) -> None:
         exc = map_hmds_error(text)
-        assert "DU1234567" not in str(exc.detail)
+        assert "DUQ123456" not in str(exc.detail)
         assert exc.detail["ibkr_message"].endswith("<account>")
 
 
