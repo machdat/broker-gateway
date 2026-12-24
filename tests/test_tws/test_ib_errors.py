@@ -61,6 +61,9 @@ class TestMapHmdsError:
         exc = map_hmds_error("Historical data request Pacing Violation")
         assert exc.status_code == 429
 
+    def test_the_word_pacing_alone_is_not_a_violation(self) -> None:
+        assert map_hmds_error("pacing settings rejected").status_code == 502
+
     @pytest.mark.parametrize(
         "text", ["pacing violation DU1234567", "no permission for DU1234567"]
     )
