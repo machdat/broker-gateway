@@ -314,4 +314,4 @@ Noch nicht festgelegt.
 
 ---
 
-*Version 2.26.1*
+*Version 2.26.2*

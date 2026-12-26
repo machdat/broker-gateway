@@ -359,6 +359,20 @@ class TestScan:
         assert exc_info.value.detail["code"] == "invalid_scan_request"
         assert exc_info.value.detail["ibkr_code"] == 10162
 
+    async def test_reject_message_carries_no_account_id(self) -> None:
+        client = _make_client(
+            scan_result=[],
+            scan_req_id=7,
+            error_events=[(7, 10197, "no permission for DUQ123456")],
+        )
+        service = TWSScannerService(client)
+        with pytest.raises(HTTPException) as exc_info:
+            await service.scan(scan_code="TOP_PERC_GAIN")
+        assert exc_info.value.detail["code"] == "invalid_scan_request"
+        assert exc_info.value.detail["message"].endswith(
+            "no permission for <account>"
+        )
+
     async def test_ignores_error_event_for_other_reqid(self) -> None:
         # Ein Fehler-Event mit fremder reqId (paralleler Request) darf den
         # eigenen Scan nicht faelschlich scheitern lassen.
