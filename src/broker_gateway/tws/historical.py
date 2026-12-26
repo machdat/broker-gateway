@@ -38,6 +38,7 @@ from broker_gateway.tws.ib_errors import (
     collect_request_errors,
     first_fatal_ib_error,
     map_hmds_error,
+    redact_account_ids,
 )
 from broker_gateway.tws.types import Bar
 
@@ -516,7 +517,7 @@ def _map_historical_error_code(code: int, message: str) -> HTTPException:
             "code": "historical_data_unavailable",
             "message": (
                 f"IBKR lehnt die Historik-/Fundamentals-Anfrage ab "
-                f"(Code {code}): {message}"
+                f"(Code {code}): {redact_account_ids(message)}"
             ),
             "ibkr_code": code,
         },

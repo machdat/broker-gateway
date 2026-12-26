@@ -50,6 +50,7 @@ from broker_gateway.tws.ib_errors import (
     collect_request_errors,
     first_fatal_ib_error,
     map_hmds_error,
+    redact_account_ids,
 )
 
 if TYPE_CHECKING:
@@ -321,7 +322,10 @@ def _map_scanner_error_code(code: int, message: str) -> HTTPException:
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         detail={
             "code": "invalid_scan_request",
-            "message": f"IBKR lehnt die Scan-Anfrage ab (Code {code}): {message}",
+            "message": (
+                f"IBKR lehnt die Scan-Anfrage ab "
+                f"(Code {code}): {redact_account_ids(message)}"
+            ),
             "ibkr_code": code,
         },
     )

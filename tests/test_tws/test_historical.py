@@ -415,6 +415,20 @@ class TestHistoricalBars:
         assert exc_info.value.detail["code"] == "historical_data_unavailable"
         assert exc_info.value.detail["ibkr_code"] == 10162
 
+    async def test_reject_message_carries_no_account_id(self) -> None:
+        client = _make_client(
+            bars=[],
+            hist_req_id=7,
+            hist_error_events=[(7, 10197, "no permission for DUQ123456")],
+        )
+        service = TWSHistoricalService(client, historical_pacing_s=0.0)
+        with pytest.raises(HTTPException) as exc_info:
+            await service.historical_bars(1, bar_size=BAR_SIZE_DAILY, duration="1 D")
+        assert exc_info.value.detail["code"] == "historical_data_unavailable"
+        assert exc_info.value.detail["message"].endswith(
+            "no permission for <account>"
+        )
+
     async def test_benign_event_165_keeps_empty_200(self) -> None:
         # Code 165 (historical data query message) ist kein Fehler - legitim
         # leere Bars bleiben 200 mit leeren records.
@@ -625,6 +639,18 @@ class TestFundamentals:
         assert exc_info.value.status_code == 404
         assert exc_info.value.detail["code"] == "historical_data_unavailable"
         assert exc_info.value.detail["ibkr_code"] == 10197
+
+    async def test_reject_message_carries_no_account_id(self) -> None:
+        client = _make_fund_client(
+            fundamentals={"ReportSnapshot": (10197, "no permission for DUQ123456")}
+        )
+        service = TWSHistoricalService(client, historical_pacing_s=0.0)
+        with pytest.raises(HTTPException) as exc_info:
+            await service.fundamentals(265598, report_types=["ReportSnapshot"])
+        assert exc_info.value.detail["code"] == "historical_data_unavailable"
+        assert exc_info.value.detail["message"].endswith(
+            "no permission for <account>"
+        )
 
     async def test_reject_foreign_reqid_ignored(self) -> None:
         # Ein Fehler-Event mit fremder reqId (paralleler Request am geteilten
