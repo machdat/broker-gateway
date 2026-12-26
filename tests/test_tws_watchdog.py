@@ -20,6 +20,8 @@ if str(_REPO_ROOT / "scripts") not in sys.path:
 
 import tws_watchdog as wd  # noqa: E402
 
+from broker_gateway.tws import ib_errors  # noqa: E402
+
 
 _NOW = datetime(2026, 6, 28, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -1457,6 +1459,29 @@ class TestDiagnoseLogAfterRestart:
         d = wd.diagnose_log(log)
         assert d.dialog_title == "[Konto] Notice"
         assert "U7654321" not in d.label()
+
+    @pytest.mark.parametrize(
+        "account",
+        [
+            "U1234567",
+            "DU1234567",
+            "DUQ123456",
+            "DUP123456",
+            "F1234567",
+            "DF1234567",
+            "DI1234567",
+        ],
+    )
+    def test_every_account_form_is_redacted_in_dialog_text(self, account: str) -> None:
+        log = _LOG_STUCK_DIALOG_WITH_TEXT.replace("DU1234567", account)
+        assert account in log
+        d = wd.diagnose_log(log)
+        assert "[Konto]" in d.dialog_text
+        assert account not in d.label()
+
+    def test_account_redaction_matches_the_service(self) -> None:
+        # The watchdog runs standalone and keeps its own copy of the pattern.
+        assert wd._ACCOUNT_RE.pattern == ib_errors._ACCOUNT_ID_RE.pattern
 
     def test_last_opened_titled_dialog_is_named(self) -> None:
         log = "\n".join(

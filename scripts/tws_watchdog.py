@@ -312,8 +312,11 @@ _STRUCTURE_TEXT_RE = re.compile(
     re.MULTILINE | re.DOTALL,
 )
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-# Account numbers (U1234567, DU1234567, F.../DF...) never reach the ntfy text.
-_ACCOUNT_RE = re.compile(r"\b(?:DU|DF|U|F)\d{5,}\b")
+# Account IDs never reach the ntfy text. Same pattern as _ACCOUNT_ID_RE in
+# broker_gateway/tws/ib_errors.py, copied because this script runs standalone.
+_ACCOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:DU[A-Z]?|DF|DI|U|F)\d{5,}(?![A-Za-z0-9])"
+)
 
 
 @dataclass(frozen=True)
