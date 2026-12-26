@@ -4,6 +4,12 @@ Alle bemerkenswerten Änderungen am Service. Format lose an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt;
 SemVer in `pyproject.toml`.
 
+## [2.26.1] - 2026-12-26 (Karte BRO-0176: Konto-IDs in Rejecttexten schwärzen)
+
+- **`404 historical_data_unavailable` und `422 invalid_scan_request`.**
+  `message` ersetzt Konto-IDs im eingebetteten IBKR-Text durch `<account>`.
+  API-Spec v1.56.0.
+
 ## [2.26.0] - 2026-12-24 (Karte BRO-0171: Error 162 mit Originaltext von IBKR)
 
 Das Gateway meldete jeden IBKR-Error 162 außer „no data“ als Pacing-Limit
