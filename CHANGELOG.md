@@ -4,6 +4,13 @@ Alle bemerkenswerten Änderungen am Service. Format lose an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt;
 SemVer in `pyproject.toml`.
 
+## [2.26.2] - 2026-12-26 (Karte BRO-0177: Watchdog schwärzt alle Konto-ID-Formen)
+
+- **ntfy-Text.** `scripts/tws_watchdog.py` ersetzt jetzt auch Paper-Konto-IDs
+  mit Buchstaben nach `DU` und `DI…` durch `[Konto]`, mit demselben Muster
+  wie der Service. Ops-Tooling: wirksam mit dem neuen Repo-Stand auf dem
+  Host, kein neues Service-Image nötig.
+
 ## [2.26.1] - 2026-12-26 (Karte BRO-0176: Konto-IDs in Rejecttexten schwärzen)
 
 - **`404 historical_data_unavailable` und `422 invalid_scan_request`.**

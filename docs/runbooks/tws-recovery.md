@@ -556,7 +556,7 @@ Default.
 
 Übernommen werden nur Texte aus Labels, Textbereichen (`JTextArea`,
 `JTextPane`) und Meldungsboxen, ohne HTML und auf 300 Zeichen gekürzt. Kontonummern
-(`U…`, `DU…`, `F…`, `DF…`) ersetzt der Watchdog durch `[Konto]`,
+(`U…`, `DU…`, `DU` mit einem Buchstaben wie `DUQ…`, `F…`, `DF…`, `DI…`) ersetzt der Watchdog durch `[Konto]`,
 einzeilige Eingabefelder (`JTextField`, Passwortfelder) liest er nie.
 
 Hängt der Paper-Container nach dem Auto-Recreate am selben Befund wie
