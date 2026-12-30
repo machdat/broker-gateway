@@ -1854,7 +1854,8 @@ class TestLiveAutoRecreate:
         rig = _LiveRig(tmp_path)
         rig.morning()
         rig.run(_monday(7, 0))
-        out = rig.run(_monday(7, 15), health="healthy")
+        rig.run(_monday(7, 15), _LOG_WAITING_2FA)  # sends the follow-up alarm
+        out = rig.run(_monday(7, 30), health="healthy")
         assert out.recovered is True and "WIEDER OK" in rig.events[0][1]
         st = wd.WatchdogState.load(rig.state_file).for_stack("live")
         assert wd._LIVE_LATCH not in st and wd._LIVE_FOLLOWUP_SENT not in st
@@ -1938,6 +1939,25 @@ class TestLiveAutoRecreate:
         assert rig.kinds == ["ntfy", "recreate"]
         rig.run(_monday(7, 15))
         assert rig.kinds == ["ntfy"] and "DOWN" in rig.events[0][1]
+
+    def test_interrupted_state_write_keeps_the_latch(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # A truncated state file would load as a fresh one, without the latch.
+        path = tmp_path / "s.json"
+        state = wd.WatchdogState()
+        state.for_stack("live")[wd._LIVE_LATCH] = "x"
+        state.save(path)
+        write_text = Path.write_text
+
+        def torn(self: Path, data: str, **kw) -> int:
+            write_text(self, data[:5], **kw)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(Path, "write_text", torn)
+        with pytest.raises(OSError):
+            state.save(path)
+        assert wd.WatchdogState.load(path).for_stack("live")[wd._LIVE_LATCH] == "x"
 
     def test_switched_off_only_alarms(self, tmp_path: Path) -> None:
         rig = _LiveRig(tmp_path)

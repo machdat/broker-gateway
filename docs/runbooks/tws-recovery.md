@@ -357,7 +357,7 @@ Der **woechentliche** IBKR-Server-Reset (Sonntag) bleibt bewusst
 2FA-pflichtig — dafuer ist `ColdRestartTime` (`TWS_COLD_RESTART`)
 absichtlich NICHT gesetzt. Dieser verbleibende woechentliche Restart
 wird ueber den reaktiven Remote-Trigger (Abschnitt 4, Remote-Restart
-Live) bequem vom Handy ausloesbar gemacht, seit v2.27.0 stoesst ihn der
+Live) bequem vom Handy auslösbar gemacht, seit v2.27.0 stößt ihn der
 Watchdog einmal selbst an (Abschnitt 3).
 
 **Wie der wöchentliche Fall wirklich aussieht** (Befund `BRO-0169`,
