@@ -363,7 +363,9 @@ Protokoll-Wort des Remote-Restart-Loops (AP-15): die Nachricht, die im
 Command-Topic einen Live-tws-force-recreate anstößt - per Watchdog-Alarm-Button
 oder manuell gesendet. Löst zunächst den Bestätigungs-Round-Trip aus, nicht
 direkt den Recreate. Das ausführende Skript ist `ops/recreate-tws-live.sh`,
-scharfgeschaltet nur mit dem Opt-in `BG_ALLOW_LIVE_RECREATE=yes`.
+scharfgeschaltet nur mit dem Opt-in `BG_ALLOW_LIVE_RECREATE=yes`. Beim
+wöchentlichen Token-Ablauf ruft der tws-Watchdog dasselbe Skript einmal pro
+Ausfall direkt auf, ohne diese Nachricht (seit v2.27.0, `BRO-0174`).
 *Quelle:* [`scripts/tws_command_listener.py`](../scripts/tws_command_listener.py),
 [`ops/recreate-tws-live.sh`](../ops/recreate-tws-live.sh).
 

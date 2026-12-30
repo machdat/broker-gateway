@@ -6,8 +6,10 @@
 # loest einen Mobile-2FA-Push aus, den nur der Operator am Handy bestaetigen
 # kann - deshalb wird dieses Skript NUR hinter einem expliziten Opt-in scharf.
 #
-# Der ntfy-Command-Listener (Folge-Karte) setzt BG_ALLOW_LIVE_RECREATE=yes und
-# ruft dieses Skript nach dem Bestaetigungs-Round-Trip auf. Von der Shell aus
+# Der ntfy-Command-Listener setzt BG_ALLOW_LIVE_RECREATE=yes und ruft dieses
+# Skript nach dem Bestaetigungs-Round-Trip auf. Ohne Round-Trip ruft es nur der
+# tws-watchdog, einmal pro Ausfall und nur beim woechentlichen Token-Ablauf
+# (Karte BRO-0174, Runbook Abschnitt 3). Von der Shell aus
 # ist ein versehentlicher Live-Recreate ohne dieses Env nicht moeglich.
 #
 # Ablauf:
@@ -15,10 +17,10 @@
 #   2. Pre-Recreate-Forensik: Container-Logs des sterbenden tws sichern
 #      (best effort, Runbook tws-recovery.md Abschnitt 4)
 #   3. GENAU EIN force-recreate des tws-Containers - kein Healthcheck-Warten,
-#      kein Retry (der Listener pollt separat; konkurrierende 2FA-Pushes
+#      kein Retry (Listener und Watchdog pruefen separat; konkurrierende 2FA-Pushes
 #      vermeiden, Runbook-Disziplin "genau EIN force-recreate")
 #
-# Aufruf (nur durch den Listener-Dienst gedacht):
+# Aufruf (fuer Listener und Watchdog gedacht):
 #   BG_ALLOW_LIVE_RECREATE=yes ./ops/recreate-tws-live.sh
 
 # Kein Pull: das Skript startet das Image neu, das compose.yaml bzw.

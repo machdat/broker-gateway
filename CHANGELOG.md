@@ -4,6 +4,28 @@ Alle bemerkenswerten Änderungen am Service. Format lose an
 [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) angelehnt;
 SemVer in `pyproject.toml`.
 
+## [2.27.0] - 2026-12-30 (Karte BRO-0174: Token-Ablauf erkennen, Live einmal selbst neu starten)
+
+Seit 09.11.2026 fiel Live jeden Montag beim Auto-Restart um 06:00 aus und
+blieb unten, bis jemand den Knopf im Alarm drückte. Ursache ist der
+wöchentliche Ablauf des Anmelde-Tokens bei IBKR.
+
+- **Eigener Befund.** Der Watchdog meldet „Anmelde-Token bei IBKR abgelaufen
+  (wöchentlich)“, wenn nach einem Neustart mit autorestart-Token der Dialog
+  „Gateway“ offen bleibt. Steht der Dialogtext im Log, muss er die
+  Ablauf-Meldung enthalten.
+- **Verhaltensänderung: automatischer Live-Recreate.** Nur bei diesem Befund
+  ruft der Watchdog ab 07:00 Europe/Vienna `ops/recreate-tws-live.sh` selbst
+  auf, genau einmal je Ausfall und nach einer ntfy-Ankündigung. Die 2FA am
+  Handy bleibt nötig. Vorher kommt der Alarm mit Knopf wie bisher.
+- **Einstellungen** in `/etc/default/broker-gateway-watchdog`:
+  `BG_WATCHDOG_AUTO_RECREATE_LIVE` (Vorgabe `1`, `0` schaltet ab) und
+  `BG_WATCHDOG_LIVE_RECREATE_FROM` (Vorgabe `07:00`).
+- **State-Datei** wird über eine temporäre Datei ersetzt, ein Abbruch beim
+  Schreiben hinterlässt keinen unlesbaren Stand mehr.
+- Ops-Tooling: wirksam mit dem neuen Repo-Stand im Live-Clone, kein neues
+  Service-Image und keine geänderte Unit nötig.
+
 ## [2.26.2] - 2026-12-26 (Karte BRO-0177: Watchdog schwärzt alle Konto-ID-Formen)
 
 - **ntfy-Text.** `scripts/tws_watchdog.py` ersetzt jetzt auch Paper-Konto-IDs

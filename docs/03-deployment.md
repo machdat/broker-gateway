@@ -298,7 +298,14 @@ sauber detektiert hat. Memory `project_live_recovery_workflow`.
 > alle 15 min) alarmiert bei dauerhaftem `tws_down` per **ntfy-Push** aufs
 > Handy und **heilt den Paper-Stack automatisch** (`ops/recreate-tws.sh
 > paper`, kein 2FA). Der Live-Stack wird nur alarmiert (Mobile-2FA →
-> manueller Recovery, siehe unten). Vollständige Diagnose, beide
+> manueller Recovery, siehe unten). Einzige Ausnahme seit v2.27.0
+> (`BRO-0174`): Beim wöchentlichen Token-Ablauf am Montag stößt der Watchdog
+> ab 07:00 Europe/Vienna genau einen Live-Recreate selbst an, die 2FA am Handy
+> bleibt nötig. Schalter und Uhrzeit (`BG_WATCHDOG_AUTO_RECREATE_LIVE`,
+> `BG_WATCHDOG_LIVE_RECREATE_FROM`) stehen in
+> `/etc/default/broker-gateway-watchdog`. Wirksam wird das mit dem `git pull`
+> im Live-Clone `/mnt/ssd/broker-gateway`, ein neues Service-Image oder eine
+> geänderte Unit braucht es nicht. Vollständige Diagnose, beide
 > Recovery-Pfade und die Watchdog-Installation:
 > **[`runbooks/tws-recovery.md`](runbooks/tws-recovery.md)**.
 
