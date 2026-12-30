@@ -7,9 +7,11 @@ ohne Docker/Netzwerk. State liegt in einer tmp-JSON-Datei.
 from __future__ import annotations
 
 import json
+import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 
@@ -1423,10 +1425,11 @@ class TestDiagnoseLogAfterRestart:
         assert d.label() == "hängt nach Neustart an Dialog (Dialogtext nicht im Log)"
 
     def test_titled_dialog_after_restart_is_stuck_with_title(self) -> None:
-        d = wd.diagnose_log(_LOG_RESTART_TITLED)
+        # "Gateway" itself is the weekly token expiry, see TestDiagnoseTokenExpiry.
+        d = wd.diagnose_log(_LOG_RESTART_TITLED.replace("entitled: Gateway;", "entitled: Notice;"))
         assert d.kind == wd.DIAG_STUCK_DIALOG
-        assert d.dialog_title == "Gateway"
-        assert d.label() == "hängt nach Neustart an Dialog „Gateway“ (Dialogtext nicht im Log)"
+        assert d.dialog_title == "Notice"
+        assert d.label() == "hängt nach Neustart an Dialog „Notice“ (Dialogtext nicht im Log)"
 
     def test_restart_that_completed_is_unknown(self) -> None:
         d = wd.diagnose_log(_LOG_RESTART_OK)
@@ -1448,6 +1451,7 @@ class TestDiagnoseLogAfterRestart:
             ]
         )
         d = wd.diagnose_log(log)
+        assert d.kind == wd.DIAG_STUCK_DIALOG
         assert d.dialog_title == "Gateway"
         assert d.dialog_text == "Please log in again for [Konto]."
         assert d.label() == 'hängt nach Neustart an Dialog „Gateway“: "Please log in again for [Konto]."'
@@ -1587,3 +1591,507 @@ class TestDownDuration:
     def test_naive_down_since_says_unknown_instead_of_raising(self) -> None:
         naive = _NOW.replace(tzinfo=None).isoformat()
         assert wd._down_duration({"down_since": naive}, _NOW) == "unbekannt"
+
+
+# ---- Weekly token expiry and automatic live recreate (BRO-0174) ----------
+
+# Text of the dialog "Gateway" as seen on the Xvfb screenshot of 21.12.2026.
+_TOKEN_EXPIRED_TEXT = (
+    "Connection to server failed: The security tokens associated with your "
+    "login credentials have expired (routinely) in accordance with our security "
+    "protocols. Please manually enter your username and password to access IBKR "
+    "Gateway."
+)
+
+
+def _gateway_dialog_with_text(text: str) -> str:
+    """Token restart, then "Gateway" with an IBC structure block (scope unknown)."""
+    return "\n".join(
+        [
+            *_LOG_EARLIER_FULL_LOGIN,
+            _ibc("detected dialog entitled: Gateway; event=Opened"),
+            _ibc("Window structure for dialog entitled: Gateway; event=Opened"),
+            "",
+            "null(javax.swing.JRootPane){javax.swing.JRootPane}",
+            f"|   null(javax.swing.JLabel){{JLabel: <html>{text}</html>}}",
+            "|   null(javax.swing.JButton){JButton: OK}",
+            "",
+            *_SOCAT_REFUSED,
+        ]
+    )
+
+
+class TestDiagnoseTokenExpiry:
+    def test_gateway_dialog_after_token_restart(self) -> None:
+        d = wd.diagnose_log(_LOG_RESTART_TITLED)
+        assert d.kind == wd.DIAG_TOKEN_EXPIRED
+        assert d.dialog_text is None
+        assert d.label() == (
+            "Anmelde-Token bei IBKR abgelaufen (wöchentlich), "
+            "Dialog „Gateway“ nach Neustart offen"
+        )
+
+    def test_version_dialog_after_token_restart_is_not(self) -> None:
+        assert wd.diagnose_log(_LOG_RESTART_UNTITLED).kind == wd.DIAG_STUCK_DIALOG
+
+    def test_expiry_text_in_structure_block(self) -> None:
+        d = wd.diagnose_log(_gateway_dialog_with_text(_TOKEN_EXPIRED_TEXT))
+        assert d.kind == wd.DIAG_TOKEN_EXPIRED
+        assert "have expired (routinely)" in d.dialog_text
+
+    def test_expiry_text_behind_the_alarm_limit_counts(self) -> None:
+        d = wd.diagnose_log(_gateway_dialog_with_text("x" * 400 + " " + _TOKEN_EXPIRED_TEXT))
+        assert d.kind == wd.DIAG_TOKEN_EXPIRED
+        assert len(d.dialog_text) == wd._DIALOG_TEXT_MAX
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Connection to server failed: Server not reachable.",
+            "Your password has expired.",
+            "The security tokens are invalid.",
+        ],
+    )
+    def test_other_text_is_not(self, text: str) -> None:
+        d = wd.diagnose_log(_gateway_dialog_with_text(text))
+        assert d.kind == wd.DIAG_STUCK_DIALOG
+        assert text in d.label()
+
+    @pytest.mark.parametrize(
+        "marker", ["autorestart file not found: full authentication will be required", None]
+    )
+    def test_restart_without_token_is_not(self, marker: str | None) -> None:
+        lines = _LOG_RESTART_TITLED.splitlines()
+        idx = next(i for i, line in enumerate(lines) if line.startswith("autorestart file"))
+        lines[idx : idx + 1] = [marker] if marker else []
+        assert wd.diagnose_log("\n".join(lines)).kind == wd.DIAG_STUCK_DIALOG
+
+    def test_gateway_started_again_after_the_dialog_is_not(self) -> None:
+        # The process with the dialog is gone, no new login window yet.
+        log = _LOG_RESTART_TITLED + (
+            "\nautorestart file found at /x: authentication will not be required"
+        )
+        assert wd.diagnose_log(log).kind != wd.DIAG_TOKEN_EXPIRED
+
+    def test_completed_login_means_the_token_was_accepted(self) -> None:
+        log = _LOG_RESTART_TITLED.replace(
+            _ibc("GATEWAY"), _ibc("Login has completed")
+        )
+        assert "Login has completed" in log.split("WINDOW_OPENED")[-1]
+        assert wd.diagnose_log(log).kind == wd.DIAG_STUCK_DIALOG
+
+    def test_closed_dialog_is_not(self) -> None:
+        log = _LOG_RESTART_TITLED + "\n" + _ibc("detected dialog entitled: Gateway; event=Closed")
+        assert wd.diagnose_log(log).kind == wd.DIAG_UNKNOWN
+
+    def test_full_login_with_open_2fa_is_waiting(self) -> None:
+        # The recreated container: no token, login click, 2FA push.
+        log = _LOG_RESTART_TITLED + "\n" + _LOG_WAITING_2FA
+        assert wd.diagnose_log(log).kind == wd.DIAG_WAITING_2FA
+
+
+# Monday 21.12.2026, Europe/Vienna is UTC+1. The auto restart ran at 06:00.
+def _monday(hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, 21, hour, minute, tzinfo=ZoneInfo("Europe/Vienna")).astimezone(
+        timezone.utc
+    )
+
+
+class _LiveRig:
+    """Drives wd.run() for live with one shared event list, to check the order."""
+
+    CMD = "https://ntfy.sh/cmd-xyz"
+
+    def __init__(self, tmp_path: Path, *, recreate_ok: bool = True) -> None:
+        self.state_file = tmp_path / "s.json"
+        self.recreate_ok = recreate_ok
+        self.ntfy_ok = True
+        self.events: list[tuple] = []
+        self.latch_on_disk: list[bool] = []
+        self.paper_recreate = _Recreate()
+
+    def _ntfy(self, title: str, message: str, priority: str, actions=None) -> bool:
+        self.events.append(("ntfy", title, message, priority, actions))
+        return self.ntfy_ok
+
+    def _recreate_live(self) -> bool:
+        self.latch_on_disk.append(
+            bool(json.loads(self.state_file.read_text())["stacks"]["live"].get(wd._LIVE_LATCH))
+        )
+        self.events.append(("recreate",))
+        return self.recreate_ok
+
+    def run(
+        self,
+        now: datetime,
+        log: str = _LOG_RESTART_TITLED,
+        *,
+        health: str = "unhealthy",
+        enabled: bool = True,
+        not_before: time = time(7, 0),
+        stacks=None,
+    ) -> wd.StackOutcome:
+        """One watchdog run, returns the outcome; events are reset first."""
+        self.events = []
+        live = wd.LiveAutoRecreate(
+            recreate=self._recreate_live,
+            not_before=not_before,
+            tz=ZoneInfo("Europe/Vienna"),
+        )
+        return wd.run(
+            stacks=stacks or _stacks(paper=False),
+            state_file=self.state_file,
+            now=now,
+            down_threshold=2,
+            realert_hours=6.0,
+            auto_recreate_paper=True,
+            docker_inspect=lambda c: health,
+            http_get=lambda u: health == "healthy",
+            ntfy_send=self._ntfy,
+            recreate=self.paper_recreate,
+            command_topic_url=self.CMD,
+            docker_logs=lambda c: log,
+            live_recreate=live if enabled else None,
+        )[0]
+
+    @property
+    def kinds(self) -> list[str]:
+        return [e[0] for e in self.events]
+
+    def morning(self) -> None:
+        """06:15 to 06:45: down, alarmed at 06:30, no recreate."""
+        for minute in (15, 30, 45):
+            self.run(_monday(6, minute))
+            assert "recreate" not in self.kinds
+
+
+class TestLiveAutoRecreate:
+    def test_before_the_time_alarm_with_button_no_recreate(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.run(_monday(6, 15))
+        assert rig.events == []
+        out = rig.run(_monday(6, 30))
+        assert out.alerted is True and out.recreated is False
+        ((_k, title, message, prio, actions),) = rig.events
+        assert "DOWN" in title and prio == "urgent"
+        assert "Befund: Anmelde-Token bei IBKR abgelaufen (wöchentlich)" in message
+        assert "Automatischer Neustart ab 07:00 Uhr" in message
+        assert "Früher geht es über den Knopf" in message
+        assert "recreate-live" in actions and rig.CMD in actions
+        rig.run(_monday(6, 59))
+        assert rig.events == []
+
+    def test_first_run_from_the_time_announces_then_recreates_once(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.morning()
+        out = rig.run(_monday(7, 0))
+        assert rig.kinds == ["ntfy", "recreate"]
+        _k, title, message, prio, actions = rig.events[0]
+        assert title.isascii()  # HTTP header
+        assert prio == "high" and actions is None
+        assert "Anmelde-Token bei IBKR abgelaufen" in message
+        assert "tws wird jetzt neu gestartet, bitte 2FA am Handy bestätigen" in message
+        assert "down seit 45 min" in message
+        assert out.recreated is True and out.up is False
+        assert rig.latch_on_disk == [True]  # latch saved before the recreate
+        assert rig.paper_recreate.calls == []
+
+    def test_time_is_local_also_in_summer(self) -> None:
+        # 05:00 UTC is 07:00 in summer, but only 06:00 in winter.
+        live = wd.LiveAutoRecreate(lambda: True, time(7, 0), ZoneInfo("Europe/Vienna"))
+        assert live.due(datetime(2026, 7, 6, 5, 0, tzinfo=timezone.utc)) is True
+        assert live.due(datetime(2026, 7, 6, 4, 59, tzinfo=timezone.utc)) is False
+        assert live.due(datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)) is False
+        assert live.due(datetime(2026, 12, 21, 6, 0, tzinfo=timezone.utc)) is True
+
+    def test_configured_time_counts(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.run(_monday(8, 0), not_before=time(8, 30))
+        rig.run(_monday(8, 15), not_before=time(8, 30))
+        assert rig.kinds == ["ntfy"] and "ab 08:30 Uhr" in rig.events[0][2]
+        rig.run(_monday(8, 30), not_before=time(8, 30))
+        assert rig.kinds == ["ntfy", "recreate"]
+
+    def test_threshold_still_applies_after_the_time(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.run(_monday(9, 0))
+        assert rig.events == []
+        rig.run(_monday(9, 15))
+        assert rig.kinds == ["ntfy", "recreate"]
+
+    def test_next_run_reports_2fa_with_button_and_no_second_recreate(
+        self, tmp_path: Path
+    ) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.morning()
+        rig.run(_monday(7, 0))
+        # 07:15, inside the re-alert window of the 06:30 alarm.
+        out = rig.run(_monday(7, 15), _LOG_WAITING_2FA)
+        assert out.alerted is True and out.recreated is False
+        ((_k, title, message, prio, actions),) = rig.events
+        assert "DOWN" in title and prio == "urgent"
+        assert "Befund: wartet auf 2FA" in message
+        assert "Automatischer Neustart lief bereits, ein weiterer folgt nicht" in message
+        assert "recreate-live" in actions
+        # Then the normal re-alert window again.
+        rig.run(_monday(7, 30), _LOG_WAITING_2FA)
+        assert rig.events == []
+        rig.run(_monday(13, 15), _LOG_WAITING_2FA)
+        assert rig.kinds == ["ntfy"]
+
+    def test_same_finding_again_in_the_episode_never_recreates_twice(
+        self, tmp_path: Path
+    ) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.morning()
+        rig.run(_monday(7, 0))
+        for i in range(1, 100):  # the next day included, state from disk each time
+            rig.run(_monday(7, 0) + timedelta(minutes=15 * i))
+            assert "recreate" not in rig.kinds
+        assert len(rig.latch_on_disk) == 1
+
+    def test_new_episode_after_recovery_can_recreate_again(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.morning()
+        rig.run(_monday(7, 0))
+        out = rig.run(_monday(7, 15), health="healthy")
+        assert out.recovered is True and "WIEDER OK" in rig.events[0][1]
+        st = wd.WatchdogState.load(rig.state_file).for_stack("live")
+        assert wd._LIVE_LATCH not in st and wd._LIVE_FOLLOWUP_SENT not in st
+
+        week = timedelta(days=7)
+        rig.run(_monday(6, 45) + week)
+        rig.run(_monday(7, 0) + week)
+        assert rig.kinds == ["ntfy", "recreate"]
+        # The follow-up alarm is due again as well.
+        rig.run(_monday(7, 15) + week, _LOG_WAITING_2FA)
+        assert rig.kinds == ["ntfy"]
+
+    def test_starting_after_the_recreate_does_not_end_the_episode(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.morning()
+        rig.run(_monday(7, 0))
+        out = rig.run(_monday(7, 5), health="starting")
+        assert out.up is True and rig.events == []  # still booting, no "WIEDER OK"
+        # Still "starting" at the next regular run: a restart loop, not up.
+        out = rig.run(_monday(7, 15), health="starting")
+        assert out.up is False
+        assert rig.kinds == ["ntfy"] and "DOWN" in rig.events[0][1]
+        rig.run(_monday(7, 30))
+        assert "recreate" not in rig.kinds
+        assert rig.run(_monday(7, 45), health="healthy").recovered is True
+
+    def test_starting_without_own_recreate_as_before(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.morning()
+        assert rig.run(_monday(6, 50), health="starting").recovered is True
+
+    def test_failed_recreate_alarms_at_once_and_is_not_repeated(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path, recreate_ok=False)
+        rig.morning()
+        out = rig.run(_monday(7, 0))
+        assert rig.kinds == ["ntfy", "recreate", "ntfy"]
+        assert out.recreated is False and out.alerted is True
+        _k, title, message, _p, actions = rig.events[-1]
+        assert "DOWN" in title and "recreate-live" in actions
+        assert "Automatischer Neustart ist fehlgeschlagen, ein weiterer folgt nicht" in message
+        rig.run(_monday(7, 15))
+        assert rig.events == []
+
+    def test_failed_announcement_postpones_the_recreate(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.morning()
+        rig.ntfy_ok = False
+        rig.run(_monday(7, 0))
+        assert "recreate" not in rig.kinds
+        rig.ntfy_ok = True
+        rig.run(_monday(7, 15))
+        assert rig.kinds == ["ntfy", "recreate"]
+
+    def test_unsaved_latch_means_no_recreate(self) -> None:
+        def persist() -> None:
+            raise OSError("disk full")
+
+        ntfy, calls = _Ntfy(), []
+        st: dict = {"down_since": _monday(6, 15).isoformat()}
+        result = wd._auto_recreate_live(
+            _stacks(paper=False)[0], st, now=_monday(7, 0),
+            live_recreate=wd.LiveAutoRecreate(
+                lambda: calls.append(1) or True, time(7, 0), timezone.utc
+            ),
+            ntfy_send=ntfy, persist=persist,
+        )
+        assert result is None
+        assert calls == [] and ntfy.calls == [] and wd._LIVE_LATCH not in st
+
+    def test_crash_during_the_recreate_keeps_the_latch(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.morning()
+
+        def killed() -> bool:
+            rig.events.append(("recreate",))
+            raise KeyboardInterrupt
+
+        rig._recreate_live = killed  # type: ignore[method-assign]
+        with pytest.raises(KeyboardInterrupt):
+            rig.run(_monday(7, 0))
+        assert rig.kinds == ["ntfy", "recreate"]
+        rig.run(_monday(7, 15))
+        assert rig.kinds == ["ntfy"] and "DOWN" in rig.events[0][1]
+
+    def test_switched_off_only_alarms(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        rig.run(_monday(7, 0), enabled=False)
+        rig.run(_monday(7, 15), enabled=False)
+        assert rig.kinds == ["ntfy"]
+        _k, _t, message, prio, actions = rig.events[0]
+        assert message.endswith("Manueller Recovery nötig (2FA am Handy) - siehe Runbook.")
+        assert "Automatischer Neustart" not in message
+        assert prio == "urgent" and "recreate-live" in actions
+        for i in range(2, 20):
+            rig.run(_monday(7, 0) + timedelta(minutes=15 * i), enabled=False)
+            assert rig.events == []
+
+    @pytest.mark.parametrize(
+        "log",
+        [
+            _LOG_WAITING_2FA,
+            _LOG_STUCK_DIALOG,
+            _LOG_RESTART_UNTITLED,
+            _LOG_RESTART_OK,
+            _LOG_INCONSPICUOUS,
+            _gateway_dialog_with_text("Connection to server failed."),
+            "",
+        ],
+    )
+    def test_other_findings_never_recreate(self, tmp_path: Path, log: str) -> None:
+        rig = _LiveRig(tmp_path)
+        for i in range(4):
+            rig.run(_monday(9, 0) + timedelta(minutes=15 * i), log)
+            assert "recreate" not in rig.kinds
+            if i == 1:
+                assert "Manueller Recovery nötig" in rig.events[0][2]
+
+    @pytest.mark.parametrize("health", ["missing", "exited"])
+    def test_container_not_running_never_recreates(self, tmp_path: Path, health: str) -> None:
+        rig = _LiveRig(tmp_path)
+        for i in range(3):
+            rig.run(_monday(9, 0) + timedelta(minutes=15 * i), health=health)
+            assert "recreate" not in rig.kinds
+
+    def test_paper_with_the_same_log_uses_the_paper_path(self, tmp_path: Path) -> None:
+        rig = _LiveRig(tmp_path)
+        for i in range(3):
+            rig.run(_monday(9, 0) + timedelta(minutes=15 * i), stacks=_stacks(live=False))
+            assert "recreate" not in rig.kinds
+        assert rig.paper_recreate.calls == ["paper"]
+
+
+class TestLiveAutoRecreateMain:
+    """main() with env settings and the real script runner."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in ("BG_WATCHDOG_AUTO_RECREATE_LIVE", "BG_WATCHDOG_LIVE_RECREATE_FROM",
+                     "BG_ALLOW_LIVE_RECREATE"):
+            monkeypatch.delenv(name, raising=False)
+
+    def _settings(self, *argv: str) -> wd.LiveAutoRecreate | None:
+        return wd._live_auto_recreate(wd._build_parser().parse_args(list(argv)))
+
+    def test_defaults_on_at_seven_in_vienna(self) -> None:
+        live = self._settings()
+        assert live.not_before == time(7, 0)
+        assert str(live.tz) == "Europe/Vienna"
+        args = wd._build_parser().parse_args([])
+        assert args.live_recreate_script == _REPO_ROOT / "ops" / "recreate-tws-live.sh"
+        assert args.live_recreate_script.is_file()
+
+    @pytest.mark.parametrize(
+        ("value", "on"),
+        [("1", True), ("", True), ("yes", True), ("0", False), ("off", False), ("nein", False)],
+    )
+    def test_env_switch(self, monkeypatch: pytest.MonkeyPatch, value: str, on: bool) -> None:
+        monkeypatch.setenv("BG_WATCHDOG_AUTO_RECREATE_LIVE", value)
+        assert (self._settings() is not None) is on
+
+    def test_cli_switch(self) -> None:
+        assert self._settings("--no-auto-recreate-live") is None
+
+    @pytest.mark.parametrize(
+        ("value", "expected"), [("08:30", time(8, 30)), (" 6:15 ", time(6, 15)), ("", time(7, 0))]
+    )
+    def test_env_time(self, monkeypatch: pytest.MonkeyPatch, value: str, expected: time) -> None:
+        monkeypatch.setenv("BG_WATCHDOG_LIVE_RECREATE_FROM", value)
+        assert self._settings().not_before == expected
+
+    @pytest.mark.parametrize("value", ["25:00", "sieben", "07:00  # Kommentar"])
+    def test_bad_time_disables_with_warning(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str
+    ) -> None:
+        monkeypatch.setenv("BG_WATCHDOG_LIVE_RECREATE_FROM", value)
+        assert self._settings() is None
+        assert "BG_WATCHDOG_LIVE_RECREATE_FROM" in capsys.readouterr().err
+
+    def test_missing_tzdata_disables_with_warning(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def missing(key: str):
+            raise ZoneInfoNotFoundError(key)
+
+        monkeypatch.setattr(wd, "ZoneInfo", missing)
+        assert self._settings() is None
+        assert "tzdata" in capsys.readouterr().err
+
+    def test_main_runs_the_script_with_opt_in(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        script = tmp_path / "recreate-live.sh"
+        script.write_text(
+            f'echo "allow=$BG_ALLOW_LIVE_RECREATE repo=$BG_LIVE_REPO_DIR args=$#" >> "{tmp_path}/calls"\n'
+        )
+        monkeypatch.setenv("BG_LIVE_REPO_DIR", "/some/live/repo")
+        monkeypatch.setattr(wd, "_DEFAULT_STACKS", _stacks(paper=False))
+        monkeypatch.setattr(wd, "_default_docker_inspect", _inspect({"live-tws": "unhealthy"}))
+        monkeypatch.setattr(wd, "_default_http_get", _http({}))
+        monkeypatch.setattr(wd, "_default_docker_logs", _logs({"live-tws": _LOG_RESTART_TITLED}))
+        ntfy = _Ntfy()
+        monkeypatch.setattr(wd, "_default_ntfy_send", lambda url: ntfy)
+        argv = ["--ntfy-url", "http://ntfy/x", "--state-file", str(tmp_path / "s.json"),
+                "--no-version-check", "--live-recreate-from", "00:00",
+                "--live-recreate-script", str(script)]
+        assert wd.main(argv) == wd.EXIT_OK
+        assert not (tmp_path / "calls").exists()
+        assert wd.main(argv) == wd.EXIT_DOWN
+        assert wd.main(argv) == wd.EXIT_DOWN
+        assert (tmp_path / "calls").read_text() == "allow=yes repo=/some/live/repo args=0\n"
+
+    @pytest.mark.parametrize("body", ["exit 2\n", None])
+    def test_script_failure_or_missing_script_is_false(
+        self, tmp_path: Path, body: str | None
+    ) -> None:
+        script = tmp_path / "x.sh"
+        if body is not None:
+            script.write_text(body)
+        assert wd._default_recreate_live(script)() is False
+
+    @pytest.mark.skipif(os.name == "nt", reason="docker shim needs a POSIX PATH")
+    def test_real_script_saves_the_log_then_recreates_once(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # ops/recreate-tws-live.sh itself, only docker is a shim.
+        for name in ("bin", "repo", "crash"):
+            (tmp_path / name).mkdir()
+        shim = tmp_path / "bin" / "docker"
+        shim.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{tmp_path}/calls"\n')
+        shim.chmod(0o755)
+        (tmp_path / "repo" / ".env").write_text("")
+        monkeypatch.delenv("BG_ENV_FILE", raising=False)
+        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        monkeypatch.setenv("BG_LIVE_REPO_DIR", str(tmp_path / "repo"))
+        monkeypatch.setenv("BG_CRASH_LOG_DIR", str(tmp_path / "crash"))
+        assert self._settings().recreate() is True
+        calls = (tmp_path / "calls").read_text().splitlines()
+        assert calls[0] == "logs broker-gateway-tws"
+        assert calls[1:] == ["compose --env-file .env -f compose.yaml up -d --force-recreate tws"]
+        assert len(list((tmp_path / "crash").glob("tws-crash-*.log"))) == 1
