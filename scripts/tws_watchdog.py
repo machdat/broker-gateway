@@ -316,7 +316,7 @@ _LOGIN_DONE = "Login has completed"
 # Printed by the IBC start script on every Gateway start, either "autorestart
 # file found at ...: authentication will not be required" or "autorestart
 # file not found: full authentication will be required".
-_AUTORESTART_RE = re.compile(r"autorestart file (not )?found\b")
+_AUTORESTART_RE = re.compile(r"autorestart file\b.*?\b(not )?found\b")
 # Weekly token expiry (BRO-0174, seen on 21.12.2026): "... The security tokens
 # associated with your login credentials have expired (routinely) ...".
 _TOKEN_DIALOG_TITLE = "Gateway"

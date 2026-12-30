@@ -1631,6 +1631,14 @@ class TestDiagnoseTokenExpiry:
             "Dialog „Gateway“ nach Neustart offen"
         )
 
+    def test_path_before_found_counts_as_token(self) -> None:
+        log = _LOG_RESTART_TITLED.replace(
+            "autorestart file found at /home/ibgateway/Jts/x/autorestart:",
+            "autorestart file /home/ibgateway/Jts/x/autorestart found:",
+        )
+        assert log != _LOG_RESTART_TITLED
+        assert wd.diagnose_log(log).kind == wd.DIAG_TOKEN_EXPIRED
+
     def test_version_dialog_after_token_restart_is_not(self) -> None:
         assert wd.diagnose_log(_LOG_RESTART_UNTITLED).kind == wd.DIAG_STUCK_DIALOG
 
