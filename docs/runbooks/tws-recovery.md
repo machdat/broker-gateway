@@ -2,7 +2,8 @@
 
 **Karte:** `53c10ff4` · **Bezug:** v2.5.3 (Socket-Reconnect `6dbf3026`),
 v2.5.5 (Listener-Healthcheck `c7daadee`), v2.25.0 (Session-Zustand in
-`/v1/health`, Befund Dezember 2026, `BRO-0169`)
+`/v1/health`, Befund Dezember 2026, `BRO-0169`), v2.27.0 (Token-Ablauf und
+automatischer Live-Recreate, `BRO-0174`)
 
 Dieses Runbook deckt den Fall ab, dass ein tws-Stack
 (`broker-gateway-tws` live bzw. `broker-gateway-paper-tws`) nicht mehr
@@ -44,7 +45,7 @@ Ein Abnehmer wie algotrade-backtest konnte den Ausfall dort nicht sehen.
 | IB-Gateway-Java-Prozess **tot** (Listener weg) | Crash/OOM/IBKR-Kick/Saturday-Reset | ❌ Reconnect laeuft ins Leere (kein Listener) → **force-recreate noetig** |
 | Login haengt am **Versions-Dialog**, Listener kommt nie hoch | IBKR hat die laufende IB-Gateway-Version abgekuendigt | ❌ auch ein force-recreate startet dieselbe alte Version → **Versionswechsel nach Abschnitt 7** |
 | Login haengt an einem **anderen Dialog** nach dem Login | je nach Dialogtext | ❌ Recreate hilft nicht → **Abschnitt 8** |
-| Montag nach dem Auto-Restart: Dialog **„Gateway“**, kein 2FA-Push, Listener kommt nie hoch | vermutlich die wöchentliche Pflichtanmeldung bei IBKR, für die das autorestart-Token nicht reicht (seit 09.11.2026 jeden Montag, Dialogtext noch unbekannt) | ❌ Warten hilft nicht, es kommt kein Push → **Recreate mit 2FA** (Abschnitt 4, Button im Alarm), Hintergrund Abschnitt 5 |
+| Montag nach dem Auto-Restart: Dialog **„Gateway“**, kein 2FA-Push, Listener kommt nie hoch | wöchentlicher Ablauf des Anmelde-Tokens bei IBKR (seit 09.11.2026 jeden Montag, Dialogtext vom 21.12.2026 in Abschnitt 8) | ⚠️ ab 07:00 stößt der Watchdog den Recreate einmal selbst an, **die 2FA am Handy bleibt nötig** (seit v2.27.0, Abschnitt 3). Früher geht es über den Button im Alarm (Abschnitt 4), Hintergrund Abschnitt 5 |
 | Listener **offen**, IBKR verlangt „Re-login is required“, 2FA-Push alle rund 10 min | Ursache offen, beobachtet rund 9 min nach einer vollen Anmeldung (08.12. und 16.12.2026) | ❌ Push am Handy bestätigen. `/v1/health` und Watchdog sehen diesen Zustand bisher **nicht** (Folgekarte `BRO-0170`) |
 
 Der zweite Fall ist der Vorfall vom 22.–28.06.2026: ~6 Tage Live unbemerkt
@@ -75,14 +76,16 @@ watch -n5 "docker inspect -f '{{.State.Health.Status}}' broker-gateway-paper-tws
 
 Der Live-Stack laeuft am Service-Konto mit Mobile-2FA; ein force-recreate
 loest einen 2FA-Push aus, den **nur der Operator am Handy** bestaetigen
-kann. Deshalb gibt es bewusst **keinen** automatischen Live-Recovery.
+kann. Deshalb gibt es bewusst **keinen** automatischen Live-Recovery, mit
+einer Ausnahme: beim wöchentlichen Token-Ablauf stößt der Watchdog den
+Recreate einmal selbst an (Abschnitt 3, seit v2.27.0).
 
 Seit AP-15 (v2.10.0) ist dieser Recreate im Skript
 `ops/recreate-tws-live.sh` gekapselt - inklusive Pre-Recreate-Forensik
 (Container-Logs vor dem Recreate sichern, siehe Abschnitt 6). Das Skript
 wird nur scharf, wenn das Opt-in-Env `BG_ALLOW_LIVE_RECREATE=yes` gesetzt
-ist (der ntfy-Command-Listener setzt es nach dem Bestaetigungs-Round-Trip);
-von der Shell aus:
+ist (der ntfy-Command-Listener setzt es nach dem Bestaetigungs-Round-Trip,
+der Watchdog nur beim Token-Ablauf); von der Shell aus:
 
 ```bash
 BG_ALLOW_LIVE_RECREATE=yes /mnt/ssd/broker-gateway/ops/recreate-tws-live.sh
@@ -118,6 +121,8 @@ geprueft (Docker-Health + `GET /v1/health`). Bei **dauerhaftem** Down
   Down-Episode; ein gescheiterter Versuch wird im naechsten Lauf erneut
   probiert).
 - **Live:** nur Alarm (2FA-Constraint) → manueller Recovery nach Schritt 2.
+  Einzige Ausnahme ist der wöchentliche Token-Ablauf, siehe „Automatischer
+  Live-Recreate“ unten.
 - **Recovery:** wird ein zuvor alarmierter Stack wieder healthy, kommt ein
   „WIEDER OK"-Push und der Zustand wird zurueckgesetzt.
 - **IB-Gateway-Version** (Karte `BRO-0165`): hoechstens einmal pro Tag
@@ -145,6 +150,53 @@ Der Watchdog prüft die HTTP-Antwort von `/v1/health` (200 oder nicht),
 nicht deren Inhalt. Ein `"status":"degraded"` bei laufendem Prozess ist für
 ihn kein Down-Signal. Den Down erkennt er weiter am Docker-Health des
 tws-Containers.
+
+### Automatischer Live-Recreate beim Token-Ablauf
+
+**Karte:** `BRO-0174` · **Entscheidung:** Christian, 21.12.2026
+
+Lautet der Befund „Anmelde-Token bei IBKR abgelaufen (wöchentlich)“
+(Bedingung in Abschnitt 8), stößt der Watchdog den Live-Recreate selbst an.
+Für jeden anderen Live-Befund bleibt es beim reinen Alarm.
+
+1. **Vor der eingestellten Uhrzeit** (Vorgabe 07:00 Europe/Vienna) kommt der
+   Alarm mit Befund und Button wie sonst. Er nennt die Uhrzeit des
+   automatischen Neustarts. Wer früher dran ist, drückt den Button.
+2. **Der erste Lauf ab der Uhrzeit** schickt eine ntfy-Meldung mit Priorität
+   `high` („tws wird jetzt neu gestartet, bitte 2FA am Handy bestätigen“) und
+   ruft danach `ops/recreate-tws-live.sh` auf, samt Log-Sicherung und ohne den
+   Bestätigungs-Round-Trip aus Abschnitt 4. Der Timer läuft zu jeder
+   Viertelstunde, mit der Vorgabe kommt der Neustart also kurz nach 07:00.
+3. **2FA am Handy bestätigen.** Das ist der einzige Handgriff.
+4. Bleibt Live down, meldet der nächste Lauf den dann gültigen Befund, etwa
+   „wartet auf 2FA“, mit Button. Ein weiterer automatischer Recreate folgt in
+   dieser Down-Episode **nicht**, auch nicht am nächsten Tag. Erst nach
+   „WIEDER OK“ ist er wieder möglich.
+
+Der Merker (`live_auto_recreate_at` in der State-Datei) steht auf der Platte,
+bevor der Recreate beginnt. Ein Absturz oder Neustart des Watchdogs führt
+deshalb nicht zu einem zweiten Versuch. Zwei Fälle weichen vom Ablauf ab:
+
+- **Die Ankündigung geht nicht hinaus** (ntfy nicht erreichbar): kein
+  Recreate, der nächste Lauf versucht es erneut. Ohne Ankündigung rechnet
+  niemand mit dem 2FA-Push, und der eine Versuch wäre verbraucht.
+- **Das Skript scheitert:** Der Alarm mit Button kommt sofort, einen zweiten
+  Versuch gibt es nicht. Die Fehlermeldung steht in `/var/log/tws-watchdog.log`.
+
+Eine Uhrzeit, die sich nicht lesen lässt, und eine fehlende Zeitzone auf dem
+Host schalten nur den automatischen Recreate ab. Die Alarme laufen weiter,
+der Grund steht als `WARNUNG` in `/var/log/tws-watchdog.log`.
+
+**Rechte:** `tws-watchdog.service` hat wie `tws-command-listener.service` kein
+`User=`, beide laufen als root. Der Live-Recreate braucht deshalb keine
+Änderung an Unit oder sudoers. Nach dem Ausrollen auf cma-pi-1 prüfen:
+
+```bash
+systemctl show -p User tws-watchdog.service tws-command-listener.service   # beide "User="
+cd /mnt/ssd/broker-gateway
+.venv/bin/python -c "import zoneinfo; print(zoneinfo.ZoneInfo('Europe/Vienna'))"
+grep -E '^BG_(WATCHDOG_(AUTO_RECREATE_LIVE|LIVE_RECREATE_FROM)|LIVE_REPO_DIR)' /etc/default/broker-gateway-watchdog
+```
 
 ### Installation auf cma-pi-1
 
@@ -184,6 +236,8 @@ curl -d "tws-watchdog Smoke-Test" "$BG_WATCHDOG_NTFY_URL"
 | `BG_WATCHDOG_NTFY_URL` | – (Pflicht) | ntfy-Topic-URL |
 | `BG_WATCHDOG_DOWN_THRESHOLD` | `2` | konsekutive 15-min-Laeufe vor Alarm |
 | `BG_WATCHDOG_REALERT_HOURS` | `6` | Mindestabstand zwischen Alarmen |
+| `BG_WATCHDOG_AUTO_RECREATE_LIVE` | `1` | `0` schaltet den automatischen Live-Recreate beim Token-Ablauf ab (CLI `--no-auto-recreate-live`) |
+| `BG_WATCHDOG_LIVE_RECREATE_FROM` | `07:00` | früheste Uhrzeit dafür, `HH:MM` in Europe/Vienna (CLI `--live-recreate-from`) |
 | `BG_WATCHDOG_VERSION_CHECK` | `1` | `0` schaltet die taegliche Versionspruefung ab (CLI `--no-version-check`) |
 
 ## 4. Remote-Restart Live (ntfy-Command-Loop)
@@ -303,21 +357,22 @@ Der **woechentliche** IBKR-Server-Reset (Sonntag) bleibt bewusst
 2FA-pflichtig — dafuer ist `ColdRestartTime` (`TWS_COLD_RESTART`)
 absichtlich NICHT gesetzt. Dieser verbleibende woechentliche Restart
 wird ueber den reaktiven Remote-Trigger (Abschnitt 4, Remote-Restart
-Live) bequem vom Handy ausloesbar gemacht.
+Live) bequem vom Handy auslösbar gemacht, seit v2.27.0 stößt ihn der
+Watchdog einmal selbst an (Abschnitt 3).
 
 **Wie der wöchentliche Fall wirklich aussieht** (Befund `BRO-0169`,
 Dezember 2026): Er zeigt sich nicht am Sonntag, sondern beim ersten
 Auto-Restart danach, Montag 06:00 Container-Zeit (05:00 UTC). Das Token
 wird gefunden (`autorestart file … found`), danach öffnet sich ein Dialog
-mit dem Titel „Gateway“. Vermutlich lehnt IBKR das Token beim ersten
-Neustart nach dem wöchentlichen Reset ab, belegt ist das erst mit dem
-Dialogtext. IBC versucht keinen Login, es kommt **kein
-2FA-Push**, der Listener bleibt zu. Seit 09.11.2026 lief das jeden Montag
+mit dem Titel „Gateway“. Sein Text ist seit 21.12.2026 bekannt
+(Abschnitt 8): Das Token ist planmäßig abgelaufen, IBKR verlangt die volle
+Anmeldung. Das ist kein Fehler. IBC schließt den Dialog nicht und versucht
+keinen Login, es kommt **kein 2FA-Push**, der Listener bleibt zu. Seit 09.11.2026 lief das jeden Montag
 so, bis 30.11. war es nach höchstens 2,5 h behoben, am 07.12. erst nach
-27 h und am 14.12. nach 42 h. Am Montagmorgen heißt das: nicht auf einen
-Push warten, sondern den Recreate über den Button im Alarm auslösen
-(Abschnitt 4) und die dann folgende 2FA bestätigen. Der Text des Dialogs
-„Gateway“ ist noch unbekannt, siehe Abschnitt 8.
+27 h und am 14.12. nach 42 h. Seit v2.27.0 löst der Watchdog den Recreate
+am Montag ab 07:00 einmal selbst aus (Abschnitt 3), zu tun bleibt die 2FA am
+Handy. Wer nicht warten will, drückt vorher den Button im Alarm
+(Abschnitt 4).
 
 ### Verifikationsstatus
 
@@ -497,7 +552,7 @@ abgekuendigtes Tag zuruecksetzen.
 
 ## 8. Gateway hängt an einem Dialog
 
-**Karte:** `BRO-0166`
+**Karten:** `BRO-0166`, `BRO-0169`, `BRO-0174`
 
 Leitbild: tws bleibt `unhealthy`, das Login selbst war aber erfolgreich.
 Im IBC-Log (`docker logs <stack>-tws`) steht nach `Click button: Log In`
@@ -527,7 +582,8 @@ ntfy-Text:
 | `wartet auf 2FA (Dialog Second Factor Authentication offen)` | Dialog `Second Factor Authentication` geöffnet, nicht geschlossen |
 | `hängt an Dialog nach Login: "<Dialogtext>"` | nach Login-Klick: titelloser Dialog offen, kein `Configuration tasks completed` |
 | `hängt nach Neustart an Dialog: "<Dialogtext>"` | nach Auto-Restart: titelloser Dialog offen, kein `Configuration tasks completed` (17.12.2026, Versions-Dialog) |
-| `hängt nach Neustart an Dialog „<Titel>“: "<Dialogtext>"` | nach Auto-Restart: betitelter Dialog offen, kein `Configuration tasks completed` (Montag, Dialog „Gateway“) |
+| `Anmelde-Token bei IBKR abgelaufen (wöchentlich), Dialog „Gateway“ nach Neustart offen` | nach Auto-Restart mit Token (`autorestart file found`): Dialog „Gateway“ offen, weder `Login has completed` noch `Configuration tasks completed`. Steht der Dialogtext im Log, muss er die Ablauf-Meldung sein (seit `BRO-0174`, siehe unten) |
+| `hängt nach Neustart an Dialog „<Titel>“: "<Dialogtext>"` | nach Auto-Restart: anderer betitelter Dialog offen oder „Gateway“ mit anderem Text, kein `Configuration tasks completed` |
 | kein Befund, Text wie bisher | alles andere |
 
 Gegen die acht Dumps vom 15. bis 19.12.2026 geprüft: Alle sechs aus den
@@ -545,14 +601,26 @@ das Image-eigene `run.sh`. Die Einstellung wirkt erst nach einem Recreate
 des tws-Containers. Ohne sie meldet der Watchdog
 `hängt an Dialog nach Login (Dialogtext nicht im Log)`.
 
-`untitled` erfasst den betitelten Dialog „Gateway“ vom Montag nicht, der
-Alarm nennt dann nur den Titel. Um dessen Text einmal zu sehen, gibt es
-zwei Wege. Ohne Konfigurationsänderung hilft das Bildschirmfoto aus
-Schritt 2 unten, aufgenommen am Montagmorgen vor dem Recreate. Dauerhaft
-geht es mit `BG_TWS_LOG_STRUCTURE_SCOPE=unknown` in der Pi-`.env`
-(alle Fenster, die IBC nicht kennt). Das wirkt erst nach dem nächsten
-Recreate des Live-tws und vergrößert das Log, deshalb bewusst kein
-Default.
+**Dialog „Gateway“ am Montag: Token-Ablauf.** Das Bildschirmfoto vom
+21.12.2026 (Weg aus Schritt 2 unten) zeigt den Text:
+
+> Connection to server failed: The security tokens associated with your
+> login credentials have expired (routinely) in accordance with our security
+> protocols. Please manually enter your username and password to access IBKR
+> Gateway.
+
+Ein Recreate verwirft das Token und führt zur vollen Anmeldung mit 2FA-Push.
+Am 21.12.2026 um 11:48 war der Login danach nach 14 s abgeschlossen. Bei
+diesem Befund, und nur bei diesem, recreatet der Watchdog Live selbst
+(Abschnitt 3).
+
+`untitled` erfasst betitelte Dialoge nicht, den Text von „Gateway“ kennt der
+Watchdog in der Voreinstellung also nicht und schließt aus Token-Neustart und
+Titel auf den Ablauf. Mit `BG_TWS_LOG_STRUCTURE_SCOPE=unknown` in der
+Pi-`.env` (alle Fenster, die IBC nicht kennt) steht der Text im Log, und der
+Befund gilt nur, wenn darin „security tokens“ und „expired“ vorkommen. Das
+wirkt erst nach dem nächsten Recreate des Live-tws und vergrößert das Log,
+deshalb bewusst kein Default.
 
 Übernommen werden nur Texte aus Labels, Textbereichen (`JTextArea`,
 `JTextPane`) und Meldungsboxen, ohne HTML und auf 300 Zeichen gekürzt. Kontonummern
@@ -563,7 +631,7 @@ Hängt der Paper-Container nach dem Auto-Recreate am selben Befund wie
 vorher, kommt im nächsten Lauf, auch innerhalb des Re-Alarm-Fensters,
 einmal pro Down-Episode ein Alarm mit dem Satz `ein Recreate hilft nicht`.
 Ein weiterer Recreate folgt nicht, und der Watchdog klickt nie auf
-Dialoge. Live bleibt beim reinen Alarm.
+Dialoge. Live bleibt beim reinen Alarm, außer beim Token-Ablauf (Abschnitt 3).
 
 ### Vorgehen (wie am 19.12.2026)
 
@@ -596,6 +664,9 @@ Dialoge. Live bleibt beim reinen Alarm.
    `Documents/Claude/Projects/Broker-Gateway/broker-gateway/diagnose-2026-12-19`.
 
 3. **Ursache nach Dialogtext beheben**, nicht durch weiteres Recreaten:
+   - `The security tokens associated with your login credentials have
+     expired (routinely)`: wöchentlicher Token-Ablauf, hier hilft genau ein
+     Recreate mit 2FA (Abschnitt 3 und 4).
    - `The version of the application you are running, … is no longer
      supported`: IBKR hat die IB-Gateway-Version abgekündigt.
      Versionswechsel nach Abschnitt 7.

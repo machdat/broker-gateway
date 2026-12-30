@@ -23,9 +23,13 @@ Reaktion bei dauerhaftem Down (>= ``down_threshold`` konsekutive Laeufe):
 - **ntfy-Push** auf das konfigurierte Topic (aktiver Handy-Alarm).
 - **Paper**: ``ops/recreate-tws.sh paper`` force-recreatet den tws-
   Container (kein 2FA noetig) - genau einmal pro Down-Episode.
-- **Live**: NUR Alarm. Das Live-Konto nutzt Mobile-2FA, ein
-  vollautomatischer Recovery ist damit ausgeschlossen (Operator
-  bestaetigt am Handy, siehe docs/runbooks/tws-recovery.md).
+- **Live**: Alarm. Das Live-Konto nutzt Mobile-2FA, ein vollautomatischer
+  Recovery ist damit ausgeschlossen (Operator bestaetigt am Handy, siehe
+  docs/runbooks/tws-recovery.md). Einzige Ausnahme (Karte BRO-0174): Beim
+  woechentlichen Token-Ablauf (Dialog "Gateway" nach dem Auto-Restart)
+  stoesst der Watchdog ab einer Ortszeit (Vorgabe 07:00 Europe/Vienna)
+  genau einmal pro Down-Episode ``ops/recreate-tws-live.sh`` an, nach einer
+  ntfy-Ankuendigung. Die 2FA am Handy bleibt noetig.
 
 Zustand (konsekutive Down-Zaehler, letzter Alarm-Zeitpunkt, ob in dieser
 Episode schon recreatet wurde) liegt in einer JSON-State-Datei, damit der
@@ -64,9 +68,10 @@ import re
 import subprocess  # noqa: S404 - docker/recreate-Aufruf ist beabsichtigt
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 for _path in (_REPO_ROOT, _REPO_ROOT / "src"):
@@ -83,6 +88,10 @@ _DEFAULT_STATE_FILE = Path("/var/lib/broker-gateway/tws-watchdog-state.json")
 _DEFAULT_DOWN_THRESHOLD = 2  # konsekutive Laeufe, bevor alarmiert wird
 _DEFAULT_REALERT_HOURS = 6.0  # erneuter Alarm fruehestens nach N Stunden
 _DEFAULT_RECREATE_SCRIPT = _REPO_ROOT / "ops" / "recreate-tws.sh"
+_DEFAULT_LIVE_RECREATE_SCRIPT = _REPO_ROOT / "ops" / "recreate-tws-live.sh"
+# Earliest local time for the automatic live recreate (BRO-0174).
+_DEFAULT_LIVE_RECREATE_FROM = "07:00"
+_LIVE_RECREATE_TZ = "Europe/Vienna"
 _HTTP_TIMEOUT_S = 8.0
 _DOCKER_TIMEOUT_S = 15.0
 _RECREATE_TIMEOUT_S = 180.0
@@ -170,6 +179,8 @@ class WatchdogState:
 
     # stack -> {"consecutive_down": int, "last_alert": iso|None,
     #           "recreated_this_episode": bool}
+    # Live only, once the automatic recreate was attempted (BRO-0174):
+    #   "live_auto_recreate_at": iso, "live_auto_recreate_followup_sent": bool
     stacks: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Versionspruefung (BRO-0165): {"last_check_date": "YYYY-MM-DD"|None}
     version_check: dict[str, Any] = field(default_factory=dict)
@@ -198,7 +209,10 @@ class WatchdogState:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        # Write and rename: a run killed halfway must not leave a corrupt
+        # file, load() would start fresh and forget the live latch.
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
             json.dumps(
                 {"stacks": self.stacks, "version_check": self.version_check},
                 indent=2,
@@ -206,6 +220,7 @@ class WatchdogState:
             ),
             encoding="utf-8",
         )
+        os.replace(tmp, path)
 
 
 # Typ-Aliase fuer die injizierbaren Hooks (Tests reichen Fakes rein).
@@ -213,6 +228,7 @@ DockerInspectFn = Callable[[str], str]
 HttpGetFn = Callable[[str], bool]
 NtfySendFn = Callable[..., bool]  # (title, message, priority, actions=None) -> ok
 RecreateFn = Callable[[str], bool]  # (stack_name) -> ok
+RecreateLiveFn = Callable[[], bool]  # () -> ok
 DockerLogsFn = Callable[[str], str]  # (container) -> letzte Log-Zeilen
 LocalVersionFn = Callable[[str], "str | None"]  # (container) -> Label oder None
 UpstreamVersionFn = Callable[[], "str | None"]  # () -> Label von stable oder None
@@ -285,6 +301,7 @@ def _default_docker_logs(container: str) -> str:
 
 DIAG_WAITING_2FA = "waiting_2fa"
 DIAG_STUCK_DIALOG = "stuck_dialog"
+DIAG_TOKEN_EXPIRED = "token_expired"  # noqa: S105 - finding name, no secret
 DIAG_UNKNOWN = "unknown"
 
 _NO_TITLE = "** no title **"  # IBC SwingUtils.NO_TITLE
@@ -295,6 +312,15 @@ _LOGIN_CLICK_RE = re.compile(r"Click button: (?:Paper )?Log In\b")
 # of the current login (BRO-0169: 14.12. and 17.12.2026 were missed).
 _LOGIN_WINDOW = "Login dialog WINDOW_OPENED"
 _CONFIG_DONE = "Configuration tasks completed"
+_LOGIN_DONE = "Login has completed"
+# Printed by the IBC start script on every Gateway start, either "autorestart
+# file found at ...: authentication will not be required" or "autorestart
+# file not found: full authentication will be required".
+_AUTORESTART_RE = re.compile(r"autorestart file\b.*?\b(not )?found\b")
+# Weekly token expiry (BRO-0174, seen on 21.12.2026): "... The security tokens
+# associated with your login credentials have expired (routinely) ...".
+_TOKEN_DIALOG_TITLE = "Gateway"
+_TOKEN_TEXT_MARKERS = ("security tokens", "expired")
 _DIALOG_EVENT_RE = re.compile(r"IBC: detected dialog entitled: (.*?); event=(\w[\w ]*)")
 _STRUCTURE_START_RE = re.compile(
     r"IBC: Window structure for dialog entitled: (.*?); event="
@@ -323,7 +349,8 @@ _ACCOUNT_RE = re.compile(
 class LogDiagnosis:
     """Classification of the tws state from the IBC log."""
 
-    kind: str  # DIAG_WAITING_2FA | DIAG_STUCK_DIALOG | DIAG_UNKNOWN
+    # DIAG_WAITING_2FA | DIAG_STUCK_DIALOG | DIAG_TOKEN_EXPIRED | DIAG_UNKNOWN
+    kind: str
     dialog_text: str | None = None
     # BRO-0169: title of a titled dialog (None for untitled ones) and
     # whether the segment starts at a Gateway restart without a login click.
@@ -334,6 +361,11 @@ class LogDiagnosis:
         """Text for the ntfy alarm; None if unknown (alarm as before)."""
         if self.kind == DIAG_WAITING_2FA:
             return "wartet auf 2FA (Dialog Second Factor Authentication offen)"
+        if self.kind == DIAG_TOKEN_EXPIRED:
+            return (
+                "Anmelde-Token bei IBKR abgelaufen (wöchentlich), "
+                f"Dialog „{self.dialog_title}“ nach Neustart offen"
+            )
         if self.kind == DIAG_STUCK_DIALOG:
             where = "nach Neustart an Dialog" if self.after_restart else "an Dialog nach Login"
             title = f" „{self.dialog_title}“" if self.dialog_title else ""
@@ -346,14 +378,18 @@ class LogDiagnosis:
 def _clean_dialog_text(raw: str) -> str:
     text = _HTML_TAG_RE.sub(" ", raw.replace("<br>", " "))
     text = text.replace("&nbsp;", " ").replace("&amp;", "&")
-    text = _ACCOUNT_RE.sub("[Konto]", " ".join(text.split()))
-    if len(text) > _DIALOG_TEXT_MAX:
-        text = text[: _DIALOG_TEXT_MAX - 1].rstrip() + "…"
+    return _ACCOUNT_RE.sub("[Konto]", " ".join(text.split()))
+
+
+def _cap_dialog_text(text: str | None) -> str | None:
+    """Limit a cleaned dialog text to the length of the ntfy alarm."""
+    if text is not None and len(text) > _DIALOG_TEXT_MAX:
+        return text[: _DIALOG_TEXT_MAX - 1].rstrip() + "…"
     return text
 
 
 def _dialog_text(lines: list[str], title: str = _NO_TITLE) -> str | None:
-    """Text of the last logged dialog with this title, else None."""
+    """Full text of the last logged dialog with this title, else None."""
     start = None
     for i, line in enumerate(lines):
         m = _STRUCTURE_START_RE.search(line)
@@ -381,7 +417,18 @@ def _dialog_text(lines: list[str], title: str = _NO_TITLE) -> str | None:
             texts.append(cleaned)
     if not texts:
         return None
-    return _clean_dialog_text(" ".join(texts))
+    return " ".join(texts)
+
+
+def _is_token_expiry(title: str, text: str | None) -> bool:
+    """True if an open dialog after a token restart is the weekly expiry.
+
+    By default IBC logs no text for titled dialogs, then the title decides.
+    A logged text must be the expiry message, any other text rules it out.
+    """
+    if title != _TOKEN_DIALOG_TITLE:
+        return False
+    return text is None or all(m in text.lower() for m in _TOKEN_TEXT_MARKERS)
 
 
 def diagnose_log(log_text: str) -> LogDiagnosis:
@@ -394,26 +441,37 @@ def diagnose_log(log_text: str) -> LogDiagnosis:
     - untitled dialog open and no "Configuration tasks completed"
       -> stuck at a dialog (text from the IBC structure dump).
     - after a restart without a click, a titled dialog that stayed open
-      without "Configuration tasks completed" -> stuck at that dialog.
+      without "Configuration tasks completed" -> stuck at that dialog. If the
+      restart used an autorestart token, no login completed and the dialog is
+      "Gateway" -> token expired (BRO-0174, see _is_token_expiry).
     - otherwise unknown.
     """
     lines = log_text.splitlines()
     login_idx = None
     after_restart = False
+    token_found = False  # of the most recent Gateway start
+    token_restart = False  # the login window belongs to a start with token
     for i, line in enumerate(lines):
-        if _LOGIN_CLICK_RE.search(line):
+        marker = _AUTORESTART_RE.search(line)
+        if marker:
+            # A new Gateway start: the window seen so far is gone.
+            token_found, token_restart = marker.group(1) is None, False
+        elif _LOGIN_CLICK_RE.search(line):
             login_idx, after_restart = i, False
         elif _LOGIN_WINDOW in line:
-            login_idx, after_restart = i, True
+            login_idx, after_restart, token_restart = i, True, token_found
     if login_idx is None:
         return LogDiagnosis(DIAG_UNKNOWN)
     segment = lines[login_idx + 1 :]
 
     open_dialogs: dict[str, bool] = {}
     config_done = False
+    login_done = False
     for line in segment:
         if _CONFIG_DONE in line:
             config_done = True
+        if _LOGIN_DONE in line:
+            login_done = True
         m = _DIALOG_EVENT_RE.search(line)
         if not m:
             continue
@@ -430,15 +488,19 @@ def diagnose_log(log_text: str) -> LogDiagnosis:
         return LogDiagnosis(DIAG_UNKNOWN)
     if open_dialogs.get(_NO_TITLE):
         return LogDiagnosis(
-            DIAG_STUCK_DIALOG, _dialog_text(segment), after_restart=after_restart
+            DIAG_STUCK_DIALOG,
+            _cap_dialog_text(_dialog_text(segment)),
+            after_restart=after_restart,
         )
     still_open = [title for title, is_open in open_dialogs.items() if is_open]
     if after_restart and still_open:
         title = still_open[-1]
+        text = _dialog_text(segment, title)
+        expired = token_restart and not login_done and _is_token_expiry(title, text)
         return LogDiagnosis(
-            DIAG_STUCK_DIALOG,
-            _dialog_text(segment, title),
-            dialog_title=_clean_dialog_text(title),
+            DIAG_TOKEN_EXPIRED if expired else DIAG_STUCK_DIALOG,
+            _cap_dialog_text(text),
+            dialog_title=_cap_dialog_text(_clean_dialog_text(title)),
             after_restart=True,
         )
     return LogDiagnosis(DIAG_UNKNOWN)
@@ -530,35 +592,51 @@ def _default_ntfy_send(
     return _send
 
 
+def _run_recreate_script(
+    script_path: Path, *args: str, extra_env: dict[str, str] | None = None
+) -> bool:
+    """Run a recreate script from ops/, True on exit 0."""
+    if not script_path.is_file():
+        print(
+            f"WARNUNG: Recreate-Skript {script_path} nicht gefunden.",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["bash", str(script_path), *args],
+            capture_output=True,
+            text=True,
+            timeout=_RECREATE_TIMEOUT_S,
+            env={**os.environ, **(extra_env or {})},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"WARNUNG: Recreate fehlgeschlagen: {exc}", file=sys.stderr)
+        return False
+    if proc.returncode != 0:
+        print(
+            f"WARNUNG: Recreate exit={proc.returncode}: {proc.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def _default_recreate(script_path: Path) -> RecreateFn:
     """Baut einen Recreate-Runner, der ``ops/recreate-tws.sh <stack>`` ruft."""
+    return lambda stack_name: _run_recreate_script(script_path, stack_name)
 
-    def _run(stack_name: str) -> bool:
-        if not script_path.is_file():
-            print(
-                f"WARNUNG: Recreate-Skript {script_path} nicht gefunden.",
-                file=sys.stderr,
-            )
-            return False
-        try:
-            proc = subprocess.run(  # noqa: S603
-                ["bash", str(script_path), stack_name],
-                capture_output=True,
-                text=True,
-                timeout=_RECREATE_TIMEOUT_S,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"WARNUNG: Recreate fehlgeschlagen: {exc}", file=sys.stderr)
-            return False
-        if proc.returncode != 0:
-            print(
-                f"WARNUNG: Recreate exit={proc.returncode}: {proc.stderr.strip()}",
-                file=sys.stderr,
-            )
-            return False
-        return True
 
-    return _run
+def _default_recreate_live(script_path: Path) -> RecreateLiveFn:
+    """Runner for ``ops/recreate-tws-live.sh`` with the opt-in set.
+
+    Same path as the tws-command-listener after the confirmation; the script
+    saves the container log and does exactly one force-recreate.
+    BG_LIVE_REPO_DIR comes from the shared env file, if set.
+    """
+    return lambda: _run_recreate_script(
+        script_path, extra_env={"BG_ALLOW_LIVE_RECREATE": "yes"}
+    )
 
 
 def _recreate_live_action(command_topic_url: str) -> str:
@@ -797,6 +875,73 @@ def _down_duration(st: dict[str, Any], now: datetime) -> str:
     return f"{minutes // 60} h"
 
 
+@dataclass(frozen=True)
+class LiveAutoRecreate:
+    """Automatic live recreate after a weekly token expiry (BRO-0174)."""
+
+    recreate: RecreateLiveFn
+    not_before: time  # local time of day in ``tz``
+    tz: tzinfo
+
+    def due(self, now: datetime) -> bool:
+        return now.astimezone(self.tz).time() >= self.not_before
+
+
+_LIVE_LATCH = "live_auto_recreate_at"
+_LIVE_FOLLOWUP_SENT = "live_auto_recreate_followup_sent"
+# compose.yaml healthcheck of tws: start_period 300 s + 5 retries x 30 s.
+_LIVE_BOOT_GRACE = timedelta(minutes=10)
+
+
+def _within_boot_grace(st: dict[str, Any], now: datetime) -> bool:
+    try:
+        return now - datetime.fromisoformat(st[_LIVE_LATCH]) < _LIVE_BOOT_GRACE
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _auto_recreate_live(
+    config: StackConfig,
+    st: dict[str, Any],
+    *,
+    now: datetime,
+    live_recreate: LiveAutoRecreate,
+    ntfy_send: NtfySendFn,
+    persist: Callable[[], None],
+) -> bool | None:
+    """Announce and run the one live recreate of this down episode.
+
+    The latch is on disk before anything happens, so neither a crash nor a
+    restart of the watchdog can lead to a second attempt. Without the
+    announcement nobody expects the 2FA push, so a failed push gives the
+    attempt back and the next run tries again.
+
+    Returns True/False for a recreate that succeeded/failed, None if none ran.
+    """
+    st[_LIVE_LATCH] = now.isoformat()
+    try:
+        persist()
+    except OSError as exc:
+        print(
+            f"WARNUNG: State nicht speicherbar ({type(exc).__name__}), "
+            "kein automatischer Live-Recreate.",
+            file=sys.stderr,
+        )
+        st.pop(_LIVE_LATCH)
+        return None
+    announced = ntfy_send(
+        f"broker-gateway {config.name}: tws wird neu gestartet",
+        "Live: Anmelde-Token bei IBKR abgelaufen (wöchentlich), "
+        f"down seit {_down_duration(st, now)}. tws wird jetzt neu gestartet, "
+        "bitte 2FA am Handy bestätigen.",
+        "high",
+    )
+    if not announced:
+        st.pop(_LIVE_LATCH)
+        return None
+    return live_recreate.recreate()
+
+
 def process_stack(
     config: StackConfig,
     check: StackCheck,
@@ -808,12 +953,28 @@ def process_stack(
     auto_recreate_paper: bool,
     ntfy_send: NtfySendFn,
     recreate: RecreateFn,
+    persist: Callable[[], None],
     command_topic_url: str = "",
+    live_recreate: LiveAutoRecreate | None = None,
 ) -> StackOutcome:
-    """Update the state and trigger alarm/recreate for one stack."""
+    """Update the state and trigger alarm/recreate for one stack.
+
+    ``persist`` writes the state to disk; ``live_recreate`` None switches the
+    automatic live recreate off.
+    """
     st = state.for_stack(config.name)
 
-    if check.up:
+    # After the automatic live recreate "starting" is no recovery: the episode
+    # and its latch stay. Past the boot time it counts as down, otherwise a
+    # container that restarts over and over would never raise an alarm.
+    live_booting = check.up and check.tws_health == "starting" and bool(st.get(_LIVE_LATCH))
+    if live_booting and _within_boot_grace(st, now):
+        return StackOutcome(
+            stack=config.name, up=True,
+            consecutive_down=int(st.get("consecutive_down", 0)), reason=check.reason,
+        )
+
+    if check.up and not live_booting:
         recovered = st.get("consecutive_down", 0) >= down_threshold
         reset = True
         if recovered:
@@ -833,6 +994,8 @@ def process_stack(
             st.pop("down_since", None)
             st.pop("pre_recreate_finding", None)
             st.pop("futile_recreate_alerted", None)
+            st.pop(_LIVE_LATCH, None)
+            st.pop(_LIVE_FOLLOWUP_SENT, None)
         return StackOutcome(
             stack=config.name, up=True,
             consecutive_down=int(st.get("consecutive_down", 0)),
@@ -868,6 +1031,33 @@ def process_stack(
             st["pre_recreate_finding"] = finding
             outcome.recreated = True
 
+    # The only automatic live recreate (BRO-0174): weekly token expiry, from
+    # the configured local time on, one attempt per episode.
+    live_eligible = (
+        live_recreate is not None
+        and not config.is_paper
+        and finding == DIAG_TOKEN_EXPIRED
+        and check.tws_health == "unhealthy"
+        and not st.get(_LIVE_LATCH)
+    )
+    live_scheduled = live_eligible and not live_recreate.due(now)
+    live_failed = False
+    if live_eligible and not live_scheduled:
+        result = _auto_recreate_live(
+            config, st, now=now, live_recreate=live_recreate,
+            ntfy_send=ntfy_send, persist=persist,
+        )
+        live_failed = result is False
+        if result:
+            outcome.recreated = True
+            # The announcement was this run's message. A DOWN alarm with the
+            # button now would only invite a second, competing 2FA push.
+            return outcome
+    # First DOWN alarm after the attempt goes out even inside the re-alert
+    # window: right away if the recreate failed, else in the next down run.
+    live_attempted = bool(st.get(_LIVE_LATCH))
+    live_followup_due = live_attempted and not st.get(_LIVE_FOLLOWUP_SENT)
+
     # If the recreated container shows the same finding as before the
     # recreate, a recreate does not help (BRO-0166). One alarm per episode
     # says so, even inside the re-alert window.
@@ -879,10 +1069,23 @@ def process_stack(
     )
     futile_due = recreate_futile and not st.get("futile_recreate_alerted")
 
-    if futile_due or _should_alert(st, now, realert_hours):
+    if futile_due or live_followup_due or _should_alert(st, now, realert_hours):
         prio = "urgent" if not config.is_paper else "high"
         if outcome.recreated:
             action = "Paper-tws wurde automatisch force-recreatet."
+        elif live_scheduled:
+            by_hand = "über den Knopf" if command_topic_url else "von Hand"
+            action = (
+                f"Automatischer Neustart ab {live_recreate.not_before:%H:%M} Uhr, "
+                f"danach 2FA am Handy bestätigen. Früher geht es {by_hand} - "
+                "siehe Runbook."
+            )
+        elif live_attempted:
+            ran = "ist fehlgeschlagen" if live_failed else "lief bereits"
+            action = (
+                f"Automatischer Neustart {ran}, ein weiterer folgt nicht. "
+                "Manueller Recovery nötig (2FA am Handy) - siehe Runbook."
+            )
         elif not config.is_paper:
             action = "Manueller Recovery nötig (2FA am Handy) - siehe Runbook."
         elif recreate_futile:
@@ -920,6 +1123,8 @@ def process_stack(
             outcome.alerted = True
             if recreate_futile:
                 st["futile_recreate_alerted"] = True
+            if live_attempted:
+                st[_LIVE_FOLLOWUP_SENT] = True
 
     return outcome
 
@@ -939,11 +1144,13 @@ def run(
     command_topic_url: str = "",
     version_check: VersionCheck | None = None,
     docker_logs: DockerLogsFn | None = None,
+    live_recreate: LiveAutoRecreate | None = None,
 ) -> list[StackOutcome]:
     """Fuehrt einen Watchdog-Lauf ueber alle Stacks aus.
 
     ``version_check`` None schaltet die taegliche Versionspruefung ab,
-    ``docker_logs`` None die Log-Auswertung bei down.
+    ``docker_logs`` None die Log-Auswertung bei down, ``live_recreate`` None
+    den automatischen Live-Recreate bei Token-Ablauf.
     """
     state = WatchdogState.load(state_file)
     outcomes: list[StackOutcome] = []
@@ -964,7 +1171,9 @@ def run(
             auto_recreate_paper=auto_recreate_paper,
             ntfy_send=ntfy_send,
             recreate=recreate,
+            persist=lambda: state.save(state_file),
             command_topic_url=command_topic_url,
+            live_recreate=live_recreate,
         )
         outcomes.append(outcome)
         status = "UP" if outcome.up else f"DOWN (x{outcome.consecutive_down})"
@@ -993,12 +1202,53 @@ def run(
     return outcomes
 
 
+def _env_switch(name: str) -> bool:
+    """Switch that defaults to on; anything but a clear "on" switches it off."""
+    value = os.environ.get(name, "").strip().lower()
+    return value in ("", "1", "true", "yes", "on")
+
+
+def _live_auto_recreate(args: argparse.Namespace) -> LiveAutoRecreate | None:
+    """Settings of the automatic live recreate, None if off or unusable.
+
+    A broken setting must not take the alarms down with it, so it only
+    disables the recreate and leaves a warning in the log.
+    """
+    if args.no_auto_recreate_live:
+        return None
+    raw = args.live_recreate_from.strip() or _DEFAULT_LIVE_RECREATE_FROM
+    try:
+        not_before = datetime.strptime(raw, "%H:%M").time()
+    except ValueError:
+        print(
+            f"WARNUNG: BG_WATCHDOG_LIVE_RECREATE_FROM={raw!r} ist keine Uhrzeit "
+            "HH:MM, kein automatischer Live-Recreate.",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        tz = ZoneInfo(_LIVE_RECREATE_TZ)
+    except ZoneInfoNotFoundError:
+        print(
+            f"WARNUNG: Zeitzone {_LIVE_RECREATE_TZ} nicht gefunden (tzdata fehlt), "
+            "kein automatischer Live-Recreate.",
+            file=sys.stderr,
+        )
+        return None
+    return LiveAutoRecreate(
+        recreate=_default_recreate_live(args.live_recreate_script),
+        not_before=not_before,
+        tz=tz,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tws_watchdog",
         description=(
             "Watchdog fuer die tws-Stacks: alarmiert per ntfy bei dauerhaftem "
-            "Down und force-recreatet den Paper-tws automatisch."
+            "Down und force-recreatet den Paper-tws automatisch, den Live-tws "
+            "nur beim woechentlichen Token-Ablauf und einmal pro Ausfall."
         ),
     )
     p.add_argument(
@@ -1034,6 +1284,30 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=_DEFAULT_RECREATE_SCRIPT,
         help=f"Pfad zu recreate-tws.sh (default {_DEFAULT_RECREATE_SCRIPT}).",
+    )
+    p.add_argument(
+        "--no-auto-recreate-live",
+        action="store_true",
+        default=not _env_switch("BG_WATCHDOG_AUTO_RECREATE_LIVE"),
+        help=(
+            "Automatischen Live-Recreate bei Token-Ablauf abschalten (nur "
+            "alarmieren). Env: BG_WATCHDOG_AUTO_RECREATE_LIVE=0."
+        ),
+    )
+    p.add_argument(
+        "--live-recreate-from",
+        default=os.environ.get("BG_WATCHDOG_LIVE_RECREATE_FROM", ""),
+        help=(
+            "Fruehester Zeitpunkt des automatischen Live-Recreate, HH:MM in "
+            f"{_LIVE_RECREATE_TZ} (default {_DEFAULT_LIVE_RECREATE_FROM}). "
+            "Env: BG_WATCHDOG_LIVE_RECREATE_FROM."
+        ),
+    )
+    p.add_argument(
+        "--live-recreate-script",
+        type=Path,
+        default=_DEFAULT_LIVE_RECREATE_SCRIPT,
+        help=f"Pfad zu recreate-tws-live.sh (default {_DEFAULT_LIVE_RECREATE_SCRIPT}).",
     )
     p.add_argument(
         "--command-topic-url",
@@ -1079,6 +1353,7 @@ def main(argv: list[str] | None = None) -> int:
         ntfy_send=_default_ntfy_send(args.ntfy_url),
         recreate=_default_recreate(args.recreate_script),
         command_topic_url=args.command_topic_url,
+        live_recreate=_live_auto_recreate(args),
         version_check=None
         if args.no_version_check
         else VersionCheck(
