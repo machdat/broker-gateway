@@ -5,7 +5,10 @@ nur die Pure-Python-Logik der DSL-Layer.
 """
 from __future__ import annotations
 
+import json
 from decimal import Decimal
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -19,6 +22,7 @@ from tests_paper._dsl.safety import (
     assert_paper_account,
     assert_within_paper_limits,
 )
+from tests_paper._dsl.symbols import CONID_SAP
 
 
 # ---------------------------------------------------------------------------
@@ -173,3 +177,62 @@ def test_paper_actions_accepts_du_account_at_init() -> None:
     )
     assert actions.account_id == "DU1234567"
     assert actions.cumulative_notional_usd == Decimal("0")
+
+
+# ---------------------------------------------------------------------------
+# symbols.CONID_SAP - held against the recorded instrument search (BRO-0180)
+# ---------------------------------------------------------------------------
+
+_SAP_SEARCH_RECORDING = (
+    Path(__file__).resolve().parent
+    / "fixtures"
+    / "recorded"
+    / "live"
+    / "iserver_secdef_search__GET__7e0c1d60_01.json"
+)
+"""Live recording of ``GET /iserver/secdef/search?symbol=SAP`` (IBKR, 2026-04-28)."""
+
+
+def _recorded_sap_search_hits() -> list[dict[str, Any]]:
+    """Hits of the recorded search, without a network round trip."""
+    envelope = json.loads(_SAP_SEARCH_RECORDING.read_text(encoding="utf-8"))
+    # The recording really is the answer to the search term behind CONID_SAP.
+    assert envelope["request"]["query"] == {"symbol": "SAP"}
+    assert envelope["response"]["status_code"] == 200
+    return envelope["response"]["body_json"]
+
+
+def test_conid_sap_appears_in_the_recorded_search_response() -> None:
+    """CONID_SAP must be a conid IBKR returns for "SAP".
+
+    The value before BRO-0180 was unknown to IBKR (Error 200, "No security
+    definition has been found"): ``GET /v1/instruments/<conid>`` answered 404
+    and ``GET /v1/quotes/snapshot`` left it out, so the paper test
+    ``test_snapshot_three_symbols`` failed although the service was fine.
+    This guard runs in CI without a paper stack.
+    """
+    recorded = {str(hit.get("conid")) for hit in _recorded_sap_search_hits()}
+    assert str(CONID_SAP) in recorded, (
+        f"CONID_SAP={CONID_SAP} kommt in der aufgezeichneten IBKR-Suche nach "
+        f"„SAP“ nicht vor - die conid ist IBKR unbekannt (Error 200)."
+    )
+
+
+def test_conid_sap_is_sap_se_on_ibis_not_a_namesake() -> None:
+    """The conid must name SAP SE on IBIS, not a namesake from the hit list.
+
+    The search for "SAP" also returns the sponsored ADR on NYSE, SAPUTO on TSE
+    and SAPPI on JSE. Membership alone would not catch picking one of those,
+    so the matched hit is pinned by company name and venue.
+    """
+    matches = [
+        hit
+        for hit in _recorded_sap_search_hits()
+        if str(hit.get("conid")) == str(CONID_SAP)
+    ]
+    assert len(matches) == 1, (
+        f"CONID_SAP={CONID_SAP} trifft in der aufgezeichneten IBKR-Suche nach "
+        f"„SAP“ auf {len(matches)} Treffer statt genau einen."
+    )
+    assert matches[0].get("companyName") == "SAP SE"
+    assert matches[0].get("description") == "IBIS"
